@@ -1,28 +1,47 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createClient } from '@supabase/supabase-js';
 
-// ── Configurazione ciclo attivo ──────────────────────────────────────────────
-const ACTIVE_CYCLE = '2026-12-29_ipertrofia';
+// ── Caricamento automatico di tutte le cartelle in src/data/<ciclo>/day-*.json
+const DEFAULT_CYCLE = '2026-12-29_ipertrofia';
 
-// Carica in automatico tutti i day-*.json dentro src/data/<ACTIVE_CYCLE>/
-const cycleModules = import.meta.glob('./data/2026-12-29_ipertrofia/day-*.json', {
+const cycleModules = import.meta.glob('./data/*/day-*.json', {
   eager: true,
 });
 
-const WORKOUT_PLANS = Object.entries(cycleModules)
+const { CYCLES, PLANS_BY_CYCLE } = Object.entries(cycleModules)
   .sort(([a], [b]) => a.localeCompare(b))
-  .map(([path, mod]) => {
-    const data = mod.default || mod;
-    const fallbackId = path.split('/').pop().replace('.json', '');
-    return {
-      id: data.id || fallbackId,
-      cycle: data.cycle || ACTIVE_CYCLE,
-      code: data.code || fallbackId.replace('-', ' ').toUpperCase(),
-      title: data.name || data.title || fallbackId,
-      description: data.description || '',
-      exercises: Array.isArray(data.exercises) ? data.exercises : [],
-    };
-  });
+  .reduce(
+    (acc, [path, mod]) => {
+      // path es: "./data/2026-12-29_ipertrofia/day-a.json"
+      const parts = path.split('/');
+      const cycleName = parts[2];
+      const fileName = parts[3] || '';
+      const fallbackId = fileName.replace('.json', '');
+      const data = mod.default || mod;
+
+      if (!acc.PLANS_BY_CYCLE[cycleName]) {
+        acc.PLANS_BY_CYCLE[cycleName] = [];
+        acc.CYCLES.push(cycleName);
+      }
+
+      acc.PLANS_BY_CYCLE[cycleName].push({
+        id: data.id || fallbackId,
+        cycle: cycleName,
+        code: data.code || fallbackId.replace('-', ' ').toUpperCase(),
+        title: data.name || data.title || fallbackId,
+        description: data.description || '',
+        exercises: Array.isArray(data.exercises) ? data.exercises : [],
+      });
+
+      return acc;
+    },
+    { CYCLES: [], PLANS_BY_CYCLE: {} }
+  );
+
+// Ordina i cicli dal più recente al più vecchio (formato YYYY-MM-DD_...)
+CYCLES.sort((a, b) => b.localeCompare(a));
+
+const INITIAL_CYCLE = CYCLES.includes(DEFAULT_CYCLE) ? DEFAULT_CYCLE : CYCLES[0] || '';
 
 // ── Supabase client ──────────────────────────────────────────────────────────
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
@@ -30,7 +49,7 @@ const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
 // ── Utility ──────────────────────────────────────────────────────────────────
-const draftKey = (planId) => `ngu_draft_${ACTIVE_CYCLE}_${planId}`;
+const draftKey = (cycle, planId) => `ngu_draft_${cycle}_${planId}`;
 const QUEUE_KEY = 'ngu_offline_queue_v1';
 
 const getYouTubeId = (url = '') => {
@@ -49,6 +68,8 @@ const formatTime = (sec) => {
   const r = s % 60;
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 };
+
+const formatCycleLabel = (cycle = '') => cycle.replace(/_/g, ' · ');
 
 const createInitialSets = (exercise) => {
   const count = Number(exercise.target_sets) || 3;
@@ -85,6 +106,7 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
 
+  const [selectedCycle, setSelectedCycle] = useState(INITIAL_CYCLE);
   const [selectedPlanId, setSelectedPlanId] = useState(null);
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -98,9 +120,14 @@ export default function App() {
   const [timerRunning, setTimerRunning] = useState(false);
   const timerRef = useRef(null);
 
+  const cyclePlans = useMemo(
+    () => PLANS_BY_CYCLE[selectedCycle] || [],
+    [selectedCycle]
+  );
+
   const selectedPlan = useMemo(
-    () => WORKOUT_PLANS.find((p) => p.id === selectedPlanId) || null,
-    [selectedPlanId]
+    () => cyclePlans.find((p) => p.id === selectedPlanId) || null,
+    [cyclePlans, selectedPlanId]
   );
 
   // ── Toast helper ───────────────────────────────────────────────────────────
@@ -162,14 +189,14 @@ export default function App() {
     }
   };
 
-  // ── Caricamento bozza quando cambi scheda ──────────────────────────────────
+  // ── Caricamento bozza quando cambi scheda o ciclo ──────────────────────────
   useEffect(() => {
     if (!selectedPlan) {
       setDraft(null);
       return;
     }
     try {
-      const saved = localStorage.getItem(draftKey(selectedPlan.id));
+      const saved = localStorage.getItem(draftKey(selectedPlan.cycle, selectedPlan.id));
       if (saved) {
         setDraft(JSON.parse(saved));
         return;
@@ -184,7 +211,10 @@ export default function App() {
   useEffect(() => {
     if (!selectedPlan || !draft) return;
     try {
-      localStorage.setItem(draftKey(selectedPlan.id), JSON.stringify(draft));
+      localStorage.setItem(
+        draftKey(selectedPlan.cycle, selectedPlan.id),
+        JSON.stringify(draft)
+      );
     } catch {
       // storage pieno
     }
@@ -329,7 +359,7 @@ export default function App() {
         localStorage.setItem(QUEUE_KEY, JSON.stringify(existing));
         showToast('Salvato offline — verrà sincronizzato appena torni online');
       }
-      localStorage.removeItem(draftKey(selectedPlan.id));
+      localStorage.removeItem(draftKey(selectedPlan.cycle, selectedPlan.id));
       setDraft(createEmptyDraft(selectedPlan));
     } catch {
       const existing = JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]');
@@ -356,7 +386,9 @@ export default function App() {
       <div style={styles.page}>
         <div style={styles.centerCard}>
           <h1 style={styles.brand}>Never give up</h1>
-          <p style={styles.subtitle}>Gym Tracker · {ACTIVE_CYCLE}</p>
+          <p style={styles.subtitle}>
+            Gym Tracker {selectedCycle ? `· ${formatCycleLabel(selectedCycle)}` : ''}
+          </p>
           <form onSubmit={handleLogin} style={styles.form}>
             <input
               type="email"
@@ -384,14 +416,16 @@ export default function App() {
     );
   }
 
-  // ── Rendering: Selezione scheda ────────────────────────────────────────────
+  // ── Rendering: Selezione ciclo + scheda ────────────────────────────────────
   if (!selectedPlan) {
     return (
       <div style={styles.page}>
         <header style={styles.header}>
           <div>
             <div style={styles.headerTitle}>Never give up</div>
-            <div style={styles.headerSub}>Ciclo: {ACTIVE_CYCLE}</div>
+            <div style={styles.headerSub}>
+              {selectedCycle ? formatCycleLabel(selectedCycle) : 'Nessun ciclo trovato'}
+            </div>
           </div>
           <button onClick={handleLogout} style={styles.ghostBtn}>
             Esci
@@ -399,20 +433,50 @@ export default function App() {
         </header>
 
         <main style={styles.container}>
+          {CYCLES.length > 1 && (
+            <div style={styles.cyclePickerWrap}>
+              <label htmlFor="cycle-select" style={styles.cycleLabel}>
+                Ciclo / cartella schede
+              </label>
+              <select
+                id="cycle-select"
+                value={selectedCycle}
+                onChange={(e) => {
+                  setSelectedCycle(e.target.value);
+                  setSelectedPlanId(null);
+                }}
+                style={styles.cycleSelect}
+              >
+                {CYCLES.map((cycle) => (
+                  <option key={cycle} value={cycle}>
+                    {formatCycleLabel(cycle)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <h2 style={styles.sectionTitle}>Scegli scheda</h2>
           <div style={styles.planList}>
-            {WORKOUT_PLANS.map((plan) => (
-              <button
-                key={plan.id}
-                onClick={() => setSelectedPlanId(plan.id)}
-                style={styles.planCard}
-              >
-                <div style={styles.planCode}>{plan.code}</div>
-                <div style={styles.planTitle}>{plan.title}</div>
-                {plan.description && <div style={styles.planDesc}>{plan.description}</div>}
-                <div style={styles.planMeta}>{plan.exercises.length} esercizi</div>
-              </button>
-            ))}
+            {cyclePlans.length === 0 ? (
+              <div style={styles.planDesc}>
+                Nessun file <code>day-*.json</code> trovato in{' '}
+                <code>src/data/{selectedCycle}/</code>.
+              </div>
+            ) : (
+              cyclePlans.map((plan) => (
+                <button
+                  key={`${plan.cycle}-${plan.id}`}
+                  onClick={() => setSelectedPlanId(plan.id)}
+                  style={styles.planCard}
+                >
+                  <div style={styles.planCode}>{plan.code}</div>
+                  <div style={styles.planTitle}>{plan.title}</div>
+                  {plan.description && <div style={styles.planDesc}>{plan.description}</div>}
+                  <div style={styles.planMeta}>{plan.exercises.length} esercizi</div>
+                </button>
+              ))
+            )}
           </div>
         </main>
         {toast && <div style={styles.toast}>{toast}</div>}
@@ -429,7 +493,9 @@ export default function App() {
         </button>
         <div style={{ textAlign: 'right' }}>
           <div style={styles.headerTitle}>{selectedPlan.code}</div>
-          <div style={styles.headerSub}>{isOnline ? 'Online' : 'Offline'}</div>
+          <div style={styles.headerSub}>
+            {isOnline ? 'Online' : 'Offline'} · {formatCycleLabel(selectedPlan.cycle)}
+          </div>
         </div>
       </header>
 
@@ -709,6 +775,21 @@ const styles = {
     color: '#e4e4e7',
     fontSize: 14,
     cursor: 'pointer',
+  },
+  cyclePickerWrap: {
+    marginBottom: 18,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+  },
+  cycleLabel: { fontSize: 12, color: '#a1a1aa', fontWeight: 600 },
+  cycleSelect: {
+    padding: '10px 12px',
+    borderRadius: 10,
+    border: '1px solid #3f3f46',
+    background: '#18181b',
+    color: '#f4f4f5',
+    fontSize: 15,
   },
   sectionTitle: { margin: '0 0 8px', fontSize: 20, fontWeight: 700 },
   planList: { display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 },
