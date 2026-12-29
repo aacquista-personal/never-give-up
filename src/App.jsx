@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createClient } from '@supabase/supabase-js';
 
 // ── Template locali in src/data/<ciclo>/day-*.json (usati per l'import iniziale)
-const DEFAULT_CYCLE = '2026-12-29_ipertrofia';
+const DEFAULT_CYCLE = 'default';
 
 const seedModules = import.meta.glob('./data/*/day-*.json', {
   eager: true,
