@@ -2,10 +2,10 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createClient } from '@supabase/supabase-js';
 
 // ── Configurazione ciclo attivo ──────────────────────────────────────────────
-const ACTIVE_CYCLE = '2026-12-29-ipertrofia';
+const ACTIVE_CYCLE = '2026-12-29_ipertrofia';
 
 // Carica in automatico tutti i day-*.json dentro src/data/<ACTIVE_CYCLE>/
-const cycleModules = import.meta.glob('./data/2026-12-29-ipertrofia/day-*.json', {
+const cycleModules = import.meta.glob('./data/2026-12-29_ipertrofia/day-*.json', {
   eager: true,
 });
 
