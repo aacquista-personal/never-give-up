@@ -1,5 +1,12 @@
-const CACHE_NAME = 'ngu-gym-tracker-v1';
-const ASSETS = ['/', '/index.html', '/manifest.json'];
+const CACHE_NAME = 'ngu-gym-tracker-v2';
+const ASSETS = [
+  '/',
+  '/index.html',
+  '/manifest.json',
+  '/images/exercises/petto/panca-declinata.jpeg',
+  '/images/exercises/petto/croci-cavi-bassi.jpeg',
+  '/images/exercises/bicipiti/curl-cavo-basso.jpeg'
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
