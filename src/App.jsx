@@ -1,164 +1,136 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import seed from './data/seed.json';
-import { isSupabaseConfigured, supabase } from './lib/supabase';
-import { enqueueSession, getQueue, loadDraft, removeFromQueue, saveDraft } from './lib/storage';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { createClient } from '@supabase/supabase-js';
 
-const EMPTY_SET = { weight: '', reps: '', rir: '2', done: false };
+// ── Configurazione ciclo attivo ──────────────────────────────────────────────
+const ACTIVE_CYCLE = '2026-12-29-ipertrofia';
 
-const WORKOUT_PLANS = [
-  {
-    id: 'day-a',
-    code: 'GIORNO A',
-    title: seed.name || 'Giorno A — Petto & Bicipiti',
-    description:
-      seed.description ||
-      'Focus ipertrofia controllata con attenzione a spalla destra e zona lombare.',
-    badge: 'Attiva',
-    exercises: seed.exercises || [],
-  },
-];
+// Carica in automatico tutti i day-*.json dentro src/data/<ACTIVE_CYCLE>/
+const cycleModules = import.meta.glob('./data/2026-12-29-ipertrofia/day-*.json', {
+  eager: true,
+});
 
-const FALLBACK_SVG =
-  'data:image/svg+xml;utf8,' +
-  encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="220" viewBox="0 0 640 220">
-      <rect width="640" height="220" fill="#060b14"/>
-      <rect x="12" y="12" width="616" height="196" rx="12" fill="#0e182b" stroke="#1e293b"/>
-      <text x="320" y="116" fill="#64748b" font-family="system-ui,sans-serif" font-size="16" text-anchor="middle">
-        Immagine esercizio non ancora caricata
-      </text>
-    </svg>`
-  );
+const WORKOUT_PLANS = Object.entries(cycleModules)
+  .sort(([a], [b]) => a.localeCompare(b))
+  .map(([path, mod]) => {
+    const data = mod.default || mod;
+    const fallbackId = path.split('/').pop().replace('.json', '');
+    return {
+      id: data.id || fallbackId,
+      cycle: data.cycle || ACTIVE_CYCLE,
+      code: data.code || fallbackId.replace('-', ' ').toUpperCase(),
+      title: data.name || data.title || fallbackId,
+      description: data.description || '',
+      exercises: Array.isArray(data.exercises) ? data.exercises : [],
+    };
+  });
 
-function getYouTubeThumb(url) {
-  if (!url) return '';
-  const match = url.match(/(?:v=|youtu\.be\/|embed\/)([A-Za-z0-9_-]{11})/);
-  return match ? `https://img.youtube.com/vi/${match[1]}/hqdefault.jpg` : '';
-}
+// ── Supabase client ──────────────────────────────────────────────────────────
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
-function getExerciseImage(ex) {
-  if (ex?.image_url && ex.image_url.trim()) return ex.image_url.trim();
-  const yt = getYouTubeThumb(ex?.video_url);
-  return yt || FALLBACK_SVG;
-}
+// ── Utility ──────────────────────────────────────────────────────────────────
+const draftKey = (planId) => `ngu_draft_${ACTIVE_CYCLE}_${planId}`;
+const QUEUE_KEY = 'ngu_offline_queue_v1';
 
-function formatClock(totalSec) {
-  const s = Math.max(0, Number(totalSec) || 0);
-  const mm = String(Math.floor(s / 60)).padStart(2, '0');
-  const ss = String(s % 60).padStart(2, '0');
-  return `${mm}:${ss}`;
-}
+const getYouTubeId = (url = '') => {
+  const m = url.match(/(?:v=|youtu\.be\/|embed\/)([A-Za-z0-9_-]{11})/);
+  return m ? m[1] : null;
+};
 
-function formatItalianDate() {
-  try {
-    return new Intl.DateTimeFormat('it-IT', {
-      weekday: 'short',
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-    })
-      .format(new Date())
-      .replace('.', '');
-  } catch {
-    return '';
-  }
-}
+const getFallbackThumb = (videoUrl) => {
+  const id = getYouTubeId(videoUrl);
+  return id ? `https://img.youtube.com/vi/${id}/hqdefault.jpg` : '';
+};
 
-function playBeep() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = 880;
-    gain.gain.value = 0.16;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    setTimeout(() => {
-      osc.stop();
-      ctx.close();
-    }, 350);
-  } catch {
-    // Ignora blocchi audio
-  }
-}
+const formatTime = (sec) => {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+};
 
-function normalizeRows(rawRows, targetSets, defaultReps = '10') {
-  if (Array.isArray(rawRows) && rawRows.length > 0) {
-    return rawRows.map((r) => ({
-      weight: r?.weight ?? '',
-      reps: r?.reps ?? defaultReps,
-      rir: r?.rir !== undefined && r?.rir !== '' ? String(r.rir) : '2',
-      done: Boolean(r?.done),
-    }));
-  }
-  const count = Math.max(1, Number(targetSets) || 1);
+const createInitialSets = (exercise) => {
+  const count = Number(exercise.target_sets) || 3;
   return Array.from({ length: count }, () => ({
-    weight: '',
-    reps: defaultReps,
+    kg: '',
+    reps: '',
     rir: '2',
     done: false,
   }));
-}
+};
 
-function getTagsFromNotes(notes = '') {
-  const lower = notes.toLowerCase();
-  const tags = [];
-  if (lower.includes('spalla')) {
-    tags.push({ label: 'Spalla destra', bg: '#3b2b0a', border: '#78530c', color: '#facc15' });
-  }
-  if (lower.includes('lombar')) {
-    tags.push({ label: 'Lombari', bg: '#3a0d1d', border: '#7f1d3a', color: '#fda4af' });
-  }
-  return tags;
-}
+const createEmptyDraft = (plan) => {
+  const exercisesState = {};
+  (plan?.exercises || []).forEach((ex, idx) => {
+    exercisesState[idx] = {
+      sets: createInitialSets(ex),
+      note: '',
+      tags: [],
+    };
+  });
+  return {
+    updatedAt: Date.now(),
+    exercises: exercisesState,
+  };
+};
 
+const NOTE_TAGS = ['Spalla destra', 'Epitroclea', 'Lombari', 'Carico ok', 'Aumenta next'];
+
+// ── Componente principale ────────────────────────────────────────────────────
 export default function App() {
-  const todayLabel = useMemo(() => formatItalianDate(), []);
+  const [session, setSession] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState('');
 
-  // Scheda selezionata (null => elenco schede dopo il login)
   const [selectedPlanId, setSelectedPlanId] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [toast, setToast] = useState('');
+  const [lightbox, setLightbox] = useState(null);
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
+
+  // Rest Timer
+  const [timerLeft, setTimerLeft] = useState(0);
+  const [timerTotal, setTimerTotal] = useState(0);
+  const [timerRunning, setTimerRunning] = useState(false);
+  const timerRef = useRef(null);
+
   const selectedPlan = useMemo(
     () => WORKOUT_PLANS.find((p) => p.id === selectedPlanId) || null,
     [selectedPlanId]
   );
-  const exercises = selectedPlan?.exercises || [];
 
-  const [draft, setDraft] = useState(() => loadDraft());
-  const [activeTab, setActiveTab] = useState('workout'); // 'workout' | 'history'
-  const [collapsed, setCollapsed] = useState({});
-  const [zoomImage, setZoomImage] = useState(null);
+  // ── Toast helper ───────────────────────────────────────────────────────────
+  const showToast = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(''), 2600);
+  };
 
-  // Timer recupero
-  const [timerPreset, setTimerPreset] = useState(90);
-  const [secondsLeft, setSecondsLeft] = useState(0);
-  const [timerRunning, setTimerRunning] = useState(false);
-  const [timerVisible, setTimerVisible] = useState(false);
-  const intervalRef = useRef(null);
-
-  // Rete / coda / storico locale
-  const [isOnline, setIsOnline] = useState(() => navigator.onLine);
-  const [queueCount, setQueueCount] = useState(() => getQueue().length);
-  const [historyItems, setHistoryItems] = useState(() => getQueue());
-  const [statusMsg, setStatusMsg] = useState('');
-
-  // Auth Supabase
-  const [authChecked, setAuthChecked] = useState(!isSupabaseConfigured);
-  const [user, setUser] = useState(null);
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [authLoading, setAuthLoading] = useState(false);
-  const [authMsg, setAuthMsg] = useState('');
-
+  // ── Auth listener ──────────────────────────────────────────────────────────
   useEffect(() => {
-    saveDraft(draft);
-  }, [draft]);
+    if (!supabase) {
+      setAuthLoading(false);
+      return;
+    }
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data?.session || null);
+      setAuthLoading(false);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
+      setSession(newSession);
+    });
+    return () => listener?.subscription?.unsubscribe();
+  }, []);
 
+  // ── Online/offline + sync coda ─────────────────────────────────────────────
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      flushOfflineQueue();
+    };
     const onOffline = () => setIsOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -168,1155 +140,747 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) {
-      setAuthChecked(true);
-      return;
-    }
-    supabase.auth.getSession().then(({ data }) => {
-      setUser(data?.session?.user ?? null);
-      setAuthChecked(true);
-    });
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      const nextUser = session?.user ?? null;
-      setUser(nextUser);
-      setAuthChecked(true);
-      if (!nextUser) setSelectedPlanId(null);
-    });
-    return () => sub?.subscription?.unsubscribe();
-  }, []);
+  const flushOfflineQueue = async () => {
+    if (!supabase || !navigator.onLine) return;
+    try {
+      const raw = localStorage.getItem(QUEUE_KEY);
+      if (!raw) return;
+      const queue = JSON.parse(raw);
+      if (!Array.isArray(queue) || queue.length === 0) return;
 
+      const remaining = [];
+      for (const item of queue) {
+        const { error } = await supabase.from('workouts').insert(item);
+        if (error) remaining.push(item);
+      }
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(remaining));
+      if (remaining.length === 0) {
+        showToast('Allenamenti offline sincronizzati');
+      }
+    } catch {
+      // ignora errori di parsing
+    }
+  };
+
+  // ── Caricamento bozza quando cambi scheda ──────────────────────────────────
   useEffect(() => {
-    if (!timerRunning) {
-      clearInterval(intervalRef.current);
+    if (!selectedPlan) {
+      setDraft(null);
       return;
     }
-    intervalRef.current = setInterval(() => {
-      setSecondsLeft((prev) => {
+    try {
+      const saved = localStorage.getItem(draftKey(selectedPlan.id));
+      if (saved) {
+        setDraft(JSON.parse(saved));
+        return;
+      }
+    } catch {
+      // fallback a bozza vuota
+    }
+    setDraft(createEmptyDraft(selectedPlan));
+  }, [selectedPlan]);
+
+  // ── Salvataggio automatico bozza locale ────────────────────────────────────
+  useEffect(() => {
+    if (!selectedPlan || !draft) return;
+    try {
+      localStorage.setItem(draftKey(selectedPlan.id), JSON.stringify(draft));
+    } catch {
+      // storage pieno
+    }
+  }, [selectedPlan, draft]);
+
+  // ── Rest timer effect ──────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!timerRunning) return;
+    timerRef.current = setInterval(() => {
+      setTimerLeft((prev) => {
         if (prev <= 1) {
-          clearInterval(intervalRef.current);
+          clearInterval(timerRef.current);
           setTimerRunning(false);
-          playBeep();
-          if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+          if (navigator.vibrate) navigator.vibrate([150, 80, 150]);
+          try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ctx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 880;
+            osc.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.18);
+          } catch {
+            // audio bloccato dal browser
+          }
+          showToast('Recupero terminato!');
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
-    return () => clearInterval(intervalRef.current);
+    return () => clearInterval(timerRef.current);
   }, [timerRunning]);
 
-  const { totalSetsPlanned, totalSetsCompleted, progressPct } = useMemo(() => {
-    let planned = 0;
-    let done = 0;
-    exercises.forEach((ex, exIdx) => {
-      const defReps = parseInt(ex.target_reps, 10) || '10';
-      const rows = normalizeRows(draft[exIdx], ex.target_sets, defReps);
-      planned += rows.length;
-      done += rows.filter((s) => s.done).length;
-    });
-    const pct = planned > 0 ? Math.round((done / planned) * 100) : 0;
-    return { totalSetsPlanned: planned, totalSetsCompleted: done, progressPct: pct };
-  }, [draft, exercises]);
-
-  function startRestTimer(sec) {
-    const val = Math.max(10, Number(sec) || 90);
-    setTimerPreset(val);
-    setSecondsLeft(val);
-    setTimerVisible(true);
+  const startRest = (seconds) => {
+    clearInterval(timerRef.current);
+    setTimerTotal(seconds);
+    setTimerLeft(seconds);
     setTimerRunning(true);
-  }
+  };
 
-  function updateSet(exIdx, setIdx, field, value) {
-    setDraft((prev) => {
-      const ex = exercises[exIdx];
-      const defReps = parseInt(ex.target_reps, 10) || '10';
-      const rows = [...normalizeRows(prev[exIdx], ex.target_sets, defReps)];
-      rows[setIdx] = { ...(rows[setIdx] || EMPTY_SET), [field]: value };
-      return { ...prev, [exIdx]: rows };
-    });
-  }
-
-  function addSet(exIdx) {
-    setDraft((prev) => {
-      const ex = exercises[exIdx];
-      const defReps = parseInt(ex.target_reps, 10) || '10';
-      const rows = [...normalizeRows(prev[exIdx], ex.target_sets, defReps)];
-      const last = rows[rows.length - 1];
-      rows.push({
-        weight: last?.weight ?? '',
-        reps: last?.reps ?? defReps,
-        rir: last?.rir ?? '2',
-        done: false,
-      });
-      return { ...prev, [exIdx]: rows };
-    });
-  }
-
-  function removeSet(exIdx) {
-    setDraft((prev) => {
-      const ex = exercises[exIdx];
-      const defReps = parseInt(ex.target_reps, 10) || '10';
-      const rows = [...normalizeRows(prev[exIdx], ex.target_sets, defReps)];
-      if (rows.length <= 1) return prev;
-      rows.pop();
-      return { ...prev, [exIdx]: rows };
-    });
-  }
-
-  function toggleDone(exIdx, setIdx) {
-    const ex = exercises[exIdx];
-    const defReps = parseInt(ex.target_reps, 10) || '10';
-    const rows = normalizeRows(draft[exIdx], ex.target_sets, defReps);
-    const nextDone = !rows[setIdx]?.done;
-    updateSet(exIdx, setIdx, 'done', nextDone);
-    if (nextDone) {
-      startRestTimer(ex.rest_seconds || 90);
-    }
-  }
-
-  async function handleSignIn(e) {
+  // ── Azioni Auth ────────────────────────────────────────────────────────────
+  const handleLogin = async (e) => {
     e.preventDefault();
-    if (!supabase) return;
-    setAuthLoading(true);
-    setAuthMsg('');
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    setAuthLoading(false);
-    if (error) setAuthMsg(error.message);
-  }
-
-  async function handleSignUp() {
-    if (!supabase) return;
-    setAuthLoading(true);
-    setAuthMsg('');
-    const { error } = await supabase.auth.signUp({ email, password });
-    setAuthLoading(false);
-    setAuthMsg(error ? error.message : 'Registrazione inviata: controlla la tua email per confermare.');
-  }
-
-  async function handleSignOut() {
-    if (!supabase) return;
-    await supabase.auth.signOut();
-    setSelectedPlanId(null);
-  }
-
-  async function syncQueue() {
-    const currentQueue = getQueue();
-    setQueueCount(currentQueue.length);
-    setHistoryItems(currentQueue);
-    if (!isSupabaseConfigured || !supabase || !navigator.onLine || !currentQueue.length) return;
-
-    const { data: authData } = await supabase.auth.getUser();
-    const activeUser = authData?.user;
-    if (!activeUser) return;
-
-    for (const item of currentQueue) {
-      const { data: logRow, error: logErr } = await supabase
-        .from('workout_logs')
-        .insert({ user_id: activeUser.id, notes: item.payload.workoutName })
-        .select('id')
-        .single();
-      if (logErr) continue;
-
-      const rows = [];
-      (item.payload.exercises || []).forEach((ex, exIdx) => {
-        const sets = normalizeRows(item.payload.draft?.[exIdx], ex.target_sets);
-        sets.forEach((s, sIdx) => {
-          if (s?.done || s?.weight || s?.reps) {
-            rows.push({
-              workout_log_id: logRow.id,
-              set_number: sIdx + 1,
-              weight_kg: s.weight ? Number(s.weight) : null,
-              reps: s.reps ? Number(s.reps) : null,
-              rir: s.rir !== '' ? Number(s.rir) : null,
-            });
-          }
-        });
-      });
-
-      if (rows.length) {
-        const { error: setErr } = await supabase.from('set_logs').insert(rows);
-        if (!setErr) removeFromQueue(item.id);
-      }
+    setAuthError('');
+    if (!supabase) {
+      setAuthError('Supabase non configurato (.env mancante).');
+      return;
     }
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) setAuthError(error.message);
+  };
 
-    const updated = getQueue();
-    setQueueCount(updated.length);
-    setHistoryItems(updated);
-  }
+  const handleLogout = async () => {
+    if (supabase) await supabase.auth.signOut();
+    setSelectedPlanId(null);
+  };
 
-  useEffect(() => {
-    if (isOnline && user) syncQueue();
-  }, [isOnline, user]);
-
-  function saveSession() {
-    if (!selectedPlan) return;
-    const normalizedDraft = {};
-    exercises.forEach((ex, idx) => {
-      const defReps = parseInt(ex.target_reps, 10) || '10';
-      normalizedDraft[idx] = normalizeRows(draft[idx], ex.target_sets, defReps);
+  // ── Azioni su serie / note / tag ───────────────────────────────────────────
+  const updateSet = (exIdx, setIdx, field, value) => {
+    setDraft((prev) => {
+      const next = structuredClone(prev);
+      const row = next.exercises[exIdx].sets[setIdx];
+      row[field] = value;
+      next.updatedAt = Date.now();
+      return next;
     });
-    enqueueSession({
-      planId: selectedPlan.id,
-      workoutName: selectedPlan.title,
-      savedAt: new Date().toISOString(),
-      exercises,
-      draft: normalizedDraft,
+  };
+
+  const toggleSetDone = (exIdx, setIdx, restSeconds) => {
+    const currentlyDone = draft.exercises[exIdx].sets[setIdx].done;
+    updateSet(exIdx, setIdx, 'done', !currentlyDone);
+    if (!currentlyDone && restSeconds) {
+      startRest(restSeconds);
+    }
+  };
+
+  const addSet = (exIdx) => {
+    setDraft((prev) => {
+      const next = structuredClone(prev);
+      const sets = next.exercises[exIdx].sets;
+      const last = sets[sets.length - 1] || { kg: '', reps: '', rir: '2' };
+      sets.push({ kg: last.kg, reps: last.reps, rir: last.rir, done: false });
+      next.updatedAt = Date.now();
+      return next;
     });
-    const updated = getQueue();
-    setQueueCount(updated.length);
-    setHistoryItems(updated);
-    setStatusMsg('Sessione salvata. Sincronizzazione con Supabase in corso...');
-    syncQueue();
-  }
+  };
 
-  function resetDraft() {
-    setDraft({});
-    saveDraft({});
-    setStatusMsg('Bozza azzerata per una nuova sessione.');
-  }
+  const removeSet = (exIdx, setIdx) => {
+    setDraft((prev) => {
+      const next = structuredClone(prev);
+      if (next.exercises[exIdx].sets.length > 1) {
+        next.exercises[exIdx].sets.splice(setIdx, 1);
+      }
+      next.updatedAt = Date.now();
+      return next;
+    });
+  };
 
-  // 1. GATE DI ACCESSO: prima del login solo schermata di accesso
-  if (!authChecked) {
+  const updateNote = (exIdx, value) => {
+    setDraft((prev) => {
+      const next = structuredClone(prev);
+      next.exercises[exIdx].note = value;
+      next.updatedAt = Date.now();
+      return next;
+    });
+  };
+
+  const toggleTag = (exIdx, tag) => {
+    setDraft((prev) => {
+      const next = structuredClone(prev);
+      const tags = next.exercises[exIdx].tags || [];
+      next.exercises[exIdx].tags = tags.includes(tag)
+        ? tags.filter((t) => t !== tag)
+        : [...tags, tag];
+      next.updatedAt = Date.now();
+      return next;
+    });
+  };
+
+  // ── Salvataggio sessione (online o coda offline) ───────────────────────────
+  const handleSaveWorkout = async () => {
+    if (!selectedPlan || !draft) return;
+    setSaving(true);
+    const payload = {
+      user_id: session?.user?.id || null,
+      plan_id: selectedPlan.id,
+      cycle: selectedPlan.cycle,
+      title: selectedPlan.title,
+      data: draft,
+      created_at: new Date().toISOString(),
+    };
+
+    try {
+      if (supabase && navigator.onLine) {
+        const { error } = await supabase.from('workouts').insert(payload);
+        if (error) throw error;
+        showToast('Allenamento salvato!');
+      } else {
+        const existing = JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]');
+        existing.push(payload);
+        localStorage.setItem(QUEUE_KEY, JSON.stringify(existing));
+        showToast('Salvato offline — verrà sincronizzato appena torni online');
+      }
+      localStorage.removeItem(draftKey(selectedPlan.id));
+      setDraft(createEmptyDraft(selectedPlan));
+    } catch {
+      const existing = JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]');
+      existing.push(payload);
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(existing));
+      showToast('Errore rete: messo in coda offline');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // ── Rendering: Loading ─────────────────────────────────────────────────────
+  if (authLoading) {
     return (
-      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#060b14', color: '#94a3b8' }}>
-        Caricamento...
+      <div style={styles.page}>
+        <div style={styles.centerCard}>Caricamento…</div>
       </div>
     );
   }
 
-  if (isSupabaseConfigured && !user) {
+  // ── Rendering: Login ───────────────────────────────────────────────────────
+  if (!session) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, background: '#060b14' }}>
-        <div
-          style={{
-            width: '100%',
-            maxWidth: 380,
-            background: '#0b1322',
-            border: '1px solid #1e293b',
-            borderRadius: 18,
-            padding: 24,
-            boxShadow: '0 20px 50px rgba(0,0,0,0.55)',
-          }}
-        >
-          <div style={{ fontSize: 12, fontWeight: 700, color: '#10b981', letterSpacing: 0.6, textTransform: 'uppercase' }}>
-            Never give up
-          </div>
-          <h1 style={{ margin: '6px 0 6px', fontSize: 22, color: '#f8fafc' }}>Accedi al Gym Tracker</h1>
-          <p style={{ margin: '0 0 18px', fontSize: 13, color: '#94a3b8' }}>
-            Inserisci le tue credenziali per scegliere la scheda di allenamento.
-          </p>
-
-          <form onSubmit={handleSignIn} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={styles.page}>
+        <div style={styles.centerCard}>
+          <h1 style={styles.brand}>Never give up</h1>
+          <p style={styles.subtitle}>Gym Tracker · {ACTIVE_CYCLE}</p>
+          <form onSubmit={handleLogin} style={styles.form}>
             <input
               type="email"
-              required
               placeholder="Email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              style={{
-                background: '#060b14',
-                border: '1px solid #243247',
-                borderRadius: 12,
-                padding: '12px 14px',
-                color: '#f8fafc',
-              }}
+              style={styles.input}
+              required
             />
             <input
               type="password"
-              required
               placeholder="Password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              style={{
-                background: '#060b14',
-                border: '1px solid #243247',
-                borderRadius: 12,
-                padding: '12px 14px',
-                color: '#f8fafc',
-              }}
+              style={styles.input}
+              required
             />
-            <button
-              type="submit"
-              disabled={authLoading}
-              style={{
-                marginTop: 4,
-                background: '#10b981',
-                color: '#032018',
-                border: 0,
-                borderRadius: 12,
-                padding: '12px 16px',
-                fontWeight: 700,
-                cursor: 'pointer',
-              }}
-            >
-              {authLoading ? 'Accesso...' : 'Accedi'}
-            </button>
-            <button
-              type="button"
-              disabled={authLoading}
-              onClick={handleSignUp}
-              style={{
-                background: '#132036',
-                color: '#cbd5e1',
-                border: '1px solid #243247',
-                borderRadius: 12,
-                padding: '10px 14px',
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
-            >
-              Registrati
+            {authError && <div style={styles.error}>{authError}</div>}
+            <button type="submit" style={styles.primaryBtn}>
+              Accedi
             </button>
           </form>
-
-          {authMsg && (
-            <div style={{ marginTop: 12, fontSize: 12, color: '#fbbf24', lineHeight: 1.4 }}>
-              {authMsg}
-            </div>
-          )}
         </div>
       </div>
     );
   }
 
-  // 2. ELENCO SCHEDE (dopo il login, prima di aprire il dettaglio)
-  if (!selectedPlan && activeTab === 'workout') {
+  // ── Rendering: Selezione scheda ────────────────────────────────────────────
+  if (!selectedPlan) {
     return (
-      <div style={{ minHeight: '100vh', background: '#060b14', color: '#f1f5f9', paddingBottom: 100 }}>
-        <div style={{ maxWidth: 680, margin: '0 auto', padding: '20px 14px 0' }}>
-          <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
-            <div>
-              <div style={{ fontSize: 11, fontWeight: 700, color: '#10b981', letterSpacing: 0.7, textTransform: 'uppercase' }}>
-                Never give up
-              </div>
-              <h1 style={{ margin: '4px 0 0', fontSize: 22, fontWeight: 800, color: '#f8fafc' }}>
-                Scegli scheda
-              </h1>
-              <div style={{ fontSize: 13, color: '#64748b', marginTop: 3 }}>
-                {todayLabel} · {isOnline ? 'Online' : 'Offline'}
-                {user?.email ? ` · ${user.email}` : ''}
-              </div>
-            </div>
+      <div style={styles.page}>
+        <header style={styles.header}>
+          <div>
+            <div style={styles.headerTitle}>Never give up</div>
+            <div style={styles.headerSub}>Ciclo: {ACTIVE_CYCLE}</div>
+          </div>
+          <button onClick={handleLogout} style={styles.ghostBtn}>
+            Esci
+          </button>
+        </header>
 
-            {user && (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                style={{
-                  background: '#0f1b2e',
-                  border: '1px solid #24344d',
-                  color: '#cbd5e1',
-                  borderRadius: 12,
-                  padding: '9px 13px',
-                  fontSize: 13,
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                Esci
-              </button>
-            )}
-          </header>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 20 }}>
+        <main style={styles.container}>
+          <h2 style={styles.sectionTitle}>Scegli scheda</h2>
+          <div style={styles.planList}>
             {WORKOUT_PLANS.map((plan) => (
               <button
                 key={plan.id}
-                type="button"
-                onClick={() => {
-                  setStatusMsg('');
-                  setSelectedPlanId(plan.id);
-                }}
-                style={{
-                  textAlign: 'left',
-                  width: '100%',
-                  background: '#0b1322',
-                  border: '1px solid #1a263b',
-                  borderRadius: 18,
-                  padding: 18,
-                  cursor: 'pointer',
-                  color: '#f8fafc',
-                }}
+                onClick={() => setSelectedPlanId(plan.id)}
+                style={styles.planCard}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span
-                    style={{
-                      background: '#0d2238',
-                      border: '1px solid #1d4ed8',
-                      color: '#7dd3fc',
-                      fontSize: 11,
-                      fontWeight: 800,
-                      padding: '4px 10px',
-                      borderRadius: 999,
-                      letterSpacing: 0.4,
-                    }}
-                  >
-                    {plan.code}
-                  </span>
-                  <span style={{ color: '#10b981', fontSize: 12, fontWeight: 700 }}>
-                    {plan.exercises.length} esercizi →
-                  </span>
-                </div>
-
-                <div style={{ fontSize: 18, fontWeight: 800, marginTop: 12 }}>
-                  {plan.title}
-                </div>
-                <div style={{ fontSize: 13, color: '#94a3b8', marginTop: 6, lineHeight: 1.45 }}>
-                  {plan.description}
-                </div>
+                <div style={styles.planCode}>{plan.code}</div>
+                <div style={styles.planTitle}>{plan.title}</div>
+                {plan.description && <div style={styles.planDesc}>{plan.description}</div>}
+                <div style={styles.planMeta}>{plan.exercises.length} esercizi</div>
               </button>
             ))}
           </div>
-        </div>
-
-        <nav
-          style={{
-            position: 'fixed',
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: '#060c17',
-            borderTop: '1px solid #162236',
-            padding: '8px 12px 12px',
-            zIndex: 30,
-          }}
-        >
-          <div style={{ maxWidth: 656, margin: '0 auto', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <button
-              type="button"
-              onClick={() => setActiveTab('workout')}
-              style={{
-                padding: '11px 12px',
-                borderRadius: 12,
-                border: '1px solid #0284c7',
-                background: '#0b2239',
-                color: '#38bdf8',
-                fontWeight: 700,
-                fontSize: 14,
-                cursor: 'pointer',
-              }}
-            >
-              📋 Allenamento
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('history')}
-              style={{
-                padding: '11px 12px',
-                borderRadius: 12,
-                border: '1px solid transparent',
-                background: 'transparent',
-                color: '#94a3b8',
-                fontWeight: 700,
-                fontSize: 14,
-                cursor: 'pointer',
-              }}
-            >
-              📈 Storico
-            </button>
-          </div>
-        </nav>
+        </main>
+        {toast && <div style={styles.toast}>{toast}</div>}
       </div>
     );
   }
 
-  // 3. DETTAGLIO SCHEDA / STORICO
+  // ── Rendering: Dettaglio scheda ────────────────────────────────────────────
   return (
-    <div style={{ minHeight: '100vh', background: '#060b14', color: '#f1f5f9', paddingBottom: 148 }}>
-      <div style={{ maxWidth: 680, margin: '0 auto', padding: '18px 14px 0' }}>
-        <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
-          <div>
-            {activeTab === 'workout' && selectedPlan && (
-              <button
-                type="button"
-                onClick={() => setSelectedPlanId(null)}
-                style={{
-                  background: 'transparent',
-                  border: 0,
-                  padding: 0,
-                  color: '#38bdf8',
-                  fontSize: 13,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  marginBottom: 4,
-                }}
-              >
-                ← Schede
-              </button>
-            )}
-            <h1 style={{ margin: 0, fontSize: 22, fontWeight: 800, letterSpacing: -0.3, color: '#f8fafc' }}>
-              {activeTab === 'workout' ? selectedPlan?.title : 'Storico sessioni'}
-            </h1>
-            <div style={{ fontSize: 13, color: '#64748b', marginTop: 3 }}>
-              {todayLabel} · {isOnline ? 'Online' : 'Offline'}
-              {queueCount > 0 ? ` · Coda: ${queueCount}` : ''}
-            </div>
-          </div>
+    <div style={styles.page}>
+      <header style={styles.header}>
+        <button onClick={() => setSelectedPlanId(null)} style={styles.ghostBtn}>
+          ← Schede
+        </button>
+        <div style={{ textAlign: 'right' }}>
+          <div style={styles.headerTitle}>{selectedPlan.code}</div>
+          <div style={styles.headerSub}>{isOnline ? 'Online' : 'Offline'}</div>
+        </div>
+      </header>
 
-          {activeTab === 'workout' && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-              <button
-                type="button"
-                onClick={resetDraft}
-                title="Nuova sessione / Azzera bozza"
-                style={{
-                  width: 40,
-                  height: 40,
-                  borderRadius: 12,
-                  background: '#0f1b2e',
-                  border: '1px solid #1e2d44',
-                  color: '#cbd5e1',
-                  cursor: 'pointer',
-                  fontSize: 16,
-                }}
-              >
-                ↻
-              </button>
-              <button
-                type="button"
-                onClick={saveSession}
-                style={{
-                  height: 40,
-                  padding: '0 18px',
-                  borderRadius: 12,
-                  background: '#10b981',
-                  border: 0,
-                  color: '#032018',
-                  fontWeight: 800,
-                  fontSize: 15,
-                  cursor: 'pointer',
-                }}
-              >
-                Salva
-              </button>
-            </div>
-          )}
-        </header>
+      <main style={{ ...styles.container, paddingBottom: 140 }}>
+        <h2 style={styles.sectionTitle}>{selectedPlan.title}</h2>
+        {selectedPlan.description && <p style={styles.planDesc}>{selectedPlan.description}</p>}
 
-        {activeTab === 'workout' && (
-          <>
-            <div style={{ marginTop: 16 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
-                <span style={{ color: '#94a3b8' }}>Avanzamento sessione</span>
-                <span style={{ color: '#38bdf8', fontWeight: 700 }}>
-                  {totalSetsCompleted} / {totalSetsPlanned} serie ({progressPct}%)
-                </span>
-              </div>
-              <div style={{ height: 6, borderRadius: 999, background: '#132036', overflow: 'hidden' }}>
-                <div
-                  style={{
-                    width: `${progressPct}%`,
-                    height: '100%',
-                    background: 'linear-gradient(90deg, #0ea5e9, #10b981)',
-                    transition: 'width 200ms ease',
-                  }}
-                />
-              </div>
-            </div>
+        {draft &&
+          selectedPlan.exercises.map((ex, exIdx) => {
+            const exState = draft.exercises[exIdx] || {
+              sets: createInitialSets(ex),
+              note: '',
+              tags: [],
+            };
+            const fallbackThumb = getFallbackThumb(ex.video_url);
+            const imgSrc = ex.image_url || fallbackThumb;
 
-            <div
-              style={{
-                marginTop: 14,
-                background: '#0b1322',
-                border: '1px solid #1a263b',
-                borderRadius: 14,
-                padding: '12px 14px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-                fontSize: 13,
-                color: '#cbd5e1',
-              }}
-            >
-              <span style={{ width: 8, height: 8, borderRadius: 999, background: '#f59e0b', flexShrink: 0 }} />
-              <span>Spunta una serie per avviare in automatico il recupero.</span>
-            </div>
-          </>
-        )}
-
-        {statusMsg && (
-          <div
-            style={{
-              marginTop: 10,
-              background: '#062e24',
-              border: '1px solid #10b981',
-              color: '#a7f3d0',
-              borderRadius: 12,
-              padding: '10px 12px',
-              fontSize: 13,
-            }}
-          >
-            {statusMsg}
-          </div>
-        )}
-
-        {activeTab === 'workout' ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 16 }}>
-            {exercises.map((ex, exIdx) => {
-              const defReps = parseInt(ex.target_reps, 10) || '10';
-              const rows = normalizeRows(draft[exIdx], ex.target_sets, defReps);
-              const doneCount = rows.filter((r) => r.done).length;
-              const isCollapsed = Boolean(collapsed[exIdx]);
-              const tags = getTagsFromNotes(ex.notes);
-              const imgSrc = getExerciseImage(ex);
-
-              return (
-                <section
-                  key={ex.name}
-                  style={{
-                    background: '#0b1322',
-                    border: '1px solid #1a263b',
-                    borderRadius: 18,
-                    padding: 16,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <span
-                        style={{
-                          background: '#132238',
-                          color: '#94a3b8',
-                          fontSize: 12,
-                          fontWeight: 700,
-                          padding: '3px 8px',
-                          borderRadius: 7,
-                        }}
-                      >
-                        #{exIdx + 1}
-                      </span>
-                      <span style={{ color: '#38bdf8', fontWeight: 700, fontSize: 14 }}>
-                        {rows.length} × {ex.target_reps}
-                      </span>
-                      <span style={{ color: '#64748b', fontSize: 13 }}>• rec. {ex.rest_seconds}&quot;</span>
+            return (
+              <section key={exIdx} style={styles.exCard}>
+                <div style={styles.exHeader}>
+                  <div>
+                    <div style={styles.exName}>{ex.name}</div>
+                    <div style={styles.exTarget}>
+                      {ex.target_sets} × {ex.target_reps} · Rec {ex.rest_seconds}"
                     </div>
-                    <span style={{ color: '#94a3b8', fontSize: 13, fontWeight: 600 }}>
-                      {doneCount}/{rows.length}
-                    </span>
                   </div>
+                  {ex.video_url && (
+                    <a
+                      href={ex.video_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={styles.videoLink}
+                    >
+                      Video ↗
+                    </a>
+                  )}
+                </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginTop: 8 }}>
-                    <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: '#f8fafc', lineHeight: 1.3 }}>
-                      {ex.name}
-                    </h2>
+                {imgSrc && (
+                  <img
+                    src={imgSrc}
+                    alt={ex.name}
+                    style={styles.exImage}
+                    onClick={() => setLightbox({ src: imgSrc, title: ex.name })}
+                    onError={(e) => {
+                      if (fallbackThumb && e.currentTarget.src !== fallbackThumb) {
+                        e.currentTarget.src = fallbackThumb;
+                      } else {
+                        e.currentTarget.style.display = 'none';
+                      }
+                    }}
+                  />
+                )}
+
+                {ex.notes && <div style={styles.exNotes}>{ex.notes}</div>}
+
+                <div style={styles.setHeader}>
+                  <span>#</span>
+                  <span>Kg</span>
+                  <span>Reps</span>
+                  <span>RIR</span>
+                  <span>✓</span>
+                </div>
+
+                {exState.sets.map((s, setIdx) => (
+                  <div
+                    key={setIdx}
+                    style={{
+                      ...styles.setRow,
+                      opacity: s.done ? 0.65 : 1,
+                    }}
+                  >
                     <button
-                      type="button"
-                      onClick={() => setCollapsed((p) => ({ ...p, [exIdx]: !p[exIdx] }))}
+                      onClick={() => removeSet(exIdx, setIdx)}
+                      title="Rimuovi serie"
+                      style={styles.setNum}
+                    >
+                      {setIdx + 1}
+                    </button>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      placeholder="kg"
+                      value={s.kg}
+                      onChange={(e) => updateSet(exIdx, setIdx, 'kg', e.target.value)}
+                      style={styles.cellInput}
+                    />
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      placeholder="reps"
+                      value={s.reps}
+                      onChange={(e) => updateSet(exIdx, setIdx, 'reps', e.target.value)}
+                      style={styles.cellInput}
+                    />
+                    <select
+                      value={s.rir}
+                      onChange={(e) => updateSet(exIdx, setIdx, 'rir', e.target.value)}
+                      style={styles.cellInput}
+                    >
+                      <option value="0">0</option>
+                      <option value="1">1</option>
+                      <option value="2">2</option>
+                      <option value="3">3</option>
+                      <option value="4+">4+</option>
+                    </select>
+                    <button
+                      onClick={() => toggleSetDone(exIdx, setIdx, ex.rest_seconds)}
                       style={{
-                        background: 'transparent',
-                        border: 0,
-                        color: '#94a3b8',
-                        cursor: 'pointer',
-                        fontSize: 16,
-                        padding: '2px 6px',
+                        ...styles.doneBtn,
+                        background: s.done ? '#22c55e' : '#27272a',
+                        color: s.done ? '#052e16' : '#e4e4e7',
                       }}
                     >
-                      {isCollapsed ? '⌄' : '⌃'}
+                      ✓
                     </button>
                   </div>
+                ))}
 
-                  {tags.length > 0 && (
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-                      {tags.map((t) => (
-                        <span
-                          key={t.label}
-                          style={{
-                            background: t.bg,
-                            border: `1px solid ${t.border}`,
-                            color: t.color,
-                            fontSize: 12,
-                            fontWeight: 600,
-                            padding: '4px 10px',
-                            borderRadius: 999,
-                          }}
-                        >
-                          {t.label}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                <div style={styles.exActions}>
+                  <button onClick={() => addSet(exIdx)} style={styles.smallBtn}>
+                    + Serie
+                  </button>
+                  <button onClick={() => startRest(ex.rest_seconds)} style={styles.smallBtn}>
+                    ⏱ {ex.rest_seconds}"
+                  </button>
+                </div>
 
-                  {!isCollapsed && (
-                    <>
-                      {/* Immagine SEMPRE visibile */}
-                      <div style={{ marginTop: 12 }}>
-                        <img
-                          src={imgSrc}
-                          alt={ex.name}
-                          loading="lazy"
-                          onClick={() => setZoomImage({ src: imgSrc, title: ex.name })}
-                          onError={(e) => {
-                            if (e.currentTarget.src !== FALLBACK_SVG) e.currentTarget.src = FALLBACK_SVG;
-                          }}
-                          style={{
-                            width: '100%',
-                            maxHeight: 220,
-                            objectFit: 'cover',
-                            borderRadius: 12,
-                            border: '1px solid #1e2d44',
-                            cursor: 'zoom-in',
-                            display: 'block',
-                          }}
-                        />
-                      </div>
-
-                      {ex.notes && (
-                        <div
-                          style={{
-                            marginTop: 12,
-                            background: '#060c17',
-                            border: '1px solid #162236',
-                            borderRadius: 12,
-                            padding: '11px 13px',
-                            fontSize: 13,
-                            color: '#cbd5e1',
-                            lineHeight: 1.45,
-                          }}
-                        >
-                          <strong style={{ color: '#f8fafc' }}>Note tecniche:</strong> {ex.notes}
-                        </div>
-                      )}
-
-                      <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
-                        {ex.video_url && (
-                          <a
-                            href={ex.video_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{
-                              flex: '1 1 200px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              gap: 8,
-                              background: '#2a111a',
-                              border: '1px solid #5c1d30',
-                              color: '#fda4af',
-                              borderRadius: 12,
-                              padding: '11px 14px',
-                              fontWeight: 700,
-                              fontSize: 14,
-                              textDecoration: 'none',
-                            }}
-                          >
-                            <span>▶</span>
-                            <span>Video guida</span>
-                          </a>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => startRestTimer(ex.rest_seconds || 90)}
-                          style={{
-                            background: '#0d2238',
-                            border: '1px solid #1d4ed8',
-                            color: '#7dd3fc',
-                            borderRadius: 12,
-                            padding: '11px 14px',
-                            fontWeight: 700,
-                            fontSize: 14,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          Recupero {ex.rest_seconds}&quot;
-                        </button>
-                      </div>
-
-                      <div
+                <div style={styles.tagRow}>
+                  {NOTE_TAGS.map((tag) => {
+                    const active = exState.tags?.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        onClick={() => toggleTag(exIdx, tag)}
                         style={{
-                          display: 'grid',
-                          gridTemplateColumns: '52px minmax(0, 1fr) minmax(0, 1fr) 86px 52px',
-                          gap: 8,
-                          marginTop: 16,
-                          padding: '0 4px',
-                          fontSize: 11,
-                          fontWeight: 700,
-                          color: '#64748b',
-                          textTransform: 'uppercase',
-                          letterSpacing: 0.4,
+                          ...styles.tagBtn,
+                          background: active ? '#f59e0b' : '#27272a',
+                          color: active ? '#18181b' : '#d4d4d8',
                         }}
                       >
-                        <span style={{ textAlign: 'center' }}>Serie</span>
-                        <span style={{ textAlign: 'center' }}>Carico kg</span>
-                        <span style={{ textAlign: 'center' }}>Reps</span>
-                        <span style={{ textAlign: 'center' }}>RIR</span>
-                        <span style={{ textAlign: 'center' }}>OK</span>
-                      </div>
-
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
-                        {rows.map((row, sIdx) => (
-                          <div
-                            key={sIdx}
-                            style={{
-                              display: 'grid',
-                              gridTemplateColumns: '52px minmax(0, 1fr) minmax(0, 1fr) 86px 52px',
-                              gap: 8,
-                              alignItems: 'center',
-                              background: row.done ? '#06261d' : '#08101d',
-                              border: `1px solid ${row.done ? '#10b981' : '#142033'}`,
-                              borderRadius: 12,
-                              padding: '8px 8px',
-                            }}
-                          >
-                            <span style={{ textAlign: 'center', color: '#94a3b8', fontWeight: 700, fontSize: 13 }}>
-                              #{sIdx + 1}
-                            </span>
-                            <input
-                              type="number"
-                              step="0.5"
-                              placeholder="kg"
-                              value={row.weight}
-                              onChange={(e) => updateSet(exIdx, sIdx, 'weight', e.target.value)}
-                              style={{
-                                minWidth: 0,
-                                width: '100%',
-                                background: '#111c30',
-                                border: '1px solid #22324d',
-                                borderRadius: 10,
-                                padding: '10px 8px',
-                                color: '#f8fafc',
-                                textAlign: 'center',
-                                fontWeight: 600,
-                              }}
-                            />
-                            <input
-                              type="number"
-                              value={row.reps}
-                              onChange={(e) => updateSet(exIdx, sIdx, 'reps', e.target.value)}
-                              style={{
-                                minWidth: 0,
-                                width: '100%',
-                                background: '#111c30',
-                                border: '1px solid #22324d',
-                                borderRadius: 10,
-                                padding: '10px 8px',
-                                color: '#f8fafc',
-                                textAlign: 'center',
-                                fontWeight: 700,
-                              }}
-                            />
-                            <select
-                              value={row.rir}
-                              onChange={(e) => updateSet(exIdx, sIdx, 'rir', e.target.value)}
-                              style={{
-                                minWidth: 0,
-                                width: '100%',
-                                background: '#111c30',
-                                border: '1px solid #22324d',
-                                borderRadius: 10,
-                                padding: '10px 6px',
-                                color: '#f8fafc',
-                                textAlign: 'center',
-                                fontWeight: 600,
-                              }}
-                            >
-                              <option value="0">0</option>
-                              <option value="1">1</option>
-                              <option value="2">2</option>
-                              <option value="3">3</option>
-                              <option value="4">4</option>
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => toggleDone(exIdx, sIdx)}
-                              aria-label={`Completa serie ${sIdx + 1}`}
-                              style={{
-                                height: 38,
-                                borderRadius: 10,
-                                border: `1px solid ${row.done ? '#10b981' : '#263650'}`,
-                                background: row.done ? '#10b981' : '#111c30',
-                                color: row.done ? '#032018' : '#64748b',
-                                fontWeight: 800,
-                                cursor: 'pointer',
-                              }}
-                            >
-                              ✓
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                        <button
-                          type="button"
-                          onClick={() => removeSet(exIdx)}
-                          disabled={rows.length <= 1}
-                          style={{
-                            background: '#0f1b2e',
-                            border: '1px solid #24344d',
-                            color: rows.length <= 1 ? '#475569' : '#cbd5e1',
-                            borderRadius: 9,
-                            padding: '6px 10px',
-                            fontSize: 12,
-                            fontWeight: 700,
-                            cursor: rows.length <= 1 ? 'not-allowed' : 'pointer',
-                          }}
-                        >
-                          - Serie
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => addSet(exIdx)}
-                          style={{
-                            background: '#0f1b2e',
-                            border: '1px solid #10b981',
-                            color: '#34d399',
-                            borderRadius: 9,
-                            padding: '6px 10px',
-                            fontSize: 12,
-                            fontWeight: 700,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          + Serie
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </section>
-              );
-            })}
-          </div>
-        ) : (
-          <div style={{ marginTop: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {user && (
-              <div
-                style={{
-                  background: '#0b1322',
-                  border: '1px solid #1a263b',
-                  borderRadius: 14,
-                  padding: 14,
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                }}
-              >
-                <span style={{ fontSize: 13, color: '#cbd5e1' }}>
-                  Account: <strong>{user.email}</strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  style={{
-                    background: '#17253b',
-                    color: '#f8fafc',
-                    border: '1px solid #2c4161',
-                    borderRadius: 9,
-                    padding: '7px 12px',
-                    cursor: 'pointer',
-                  }}
-                >
-                  Esci
-                </button>
-              </div>
-            )}
-
-            {historyItems.length === 0 ? (
-              <div
-                style={{
-                  background: '#0b1322',
-                  border: '1px solid #1a263b',
-                  borderRadius: 14,
-                  padding: 18,
-                  color: '#94a3b8',
-                  fontSize: 14,
-                }}
-              >
-                Nessuna sessione in coda locale. Le sessioni sincronizzate su Supabase sono archiviate sul cloud.
-              </div>
-            ) : (
-              historyItems.map((item) => (
-                <div
-                  key={item.id}
-                  style={{ background: '#0b1322', border: '1px solid #1a263b', borderRadius: 14, padding: 14 }}
-                >
-                  <div style={{ fontWeight: 700 }}>{item.payload?.workoutName || 'Sessione'}</div>
-                  <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
-                    In attesa di sincronizzazione ·{' '}
-                    {item.payload?.savedAt ? new Date(item.payload.savedAt).toLocaleString('it-IT') : ''}
-                  </div>
+                        {tag}
+                      </button>
+                    );
+                  })}
                 </div>
-              ))
-            )}
-          </div>
-        )}
-      </div>
 
-      {zoomImage && (
-        <div
-          onClick={() => setZoomImage(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(2, 6, 14, 0.88)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            zIndex: 60,
-          }}
+                <textarea
+                  rows={2}
+                  placeholder="Note esercizio…"
+                  value={exState.note}
+                  onChange={(e) => updateNote(exIdx, e.target.value)}
+                  style={styles.textarea}
+                />
+              </section>
+            );
+          })}
+
+        <button
+          onClick={handleSaveWorkout}
+          disabled={saving}
+          style={{ ...styles.primaryBtn, width: '100%', marginTop: 12 }}
         >
-          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 760, width: '100%' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-              <strong style={{ fontSize: 14 }}>{zoomImage.title}</strong>
-              <button
-                type="button"
-                onClick={() => setZoomImage(null)}
-                style={{ background: '#17253b', color: '#fff', border: 0, borderRadius: 9, padding: '6px 12px', cursor: 'pointer' }}
-              >
-                Chiudi
-              </button>
-            </div>
-            <img
-              src={zoomImage.src}
-              alt={zoomImage.title}
-              style={{ width: '100%', maxHeight: '78vh', objectFit: 'contain', borderRadius: 14, background: '#060b14' }}
-            />
-          </div>
-        </div>
-      )}
+          {saving ? 'Salvataggio…' : 'Concludi e salva allenamento'}
+        </button>
+      </main>
 
-      {timerVisible && activeTab === 'workout' && selectedPlan && (
-        <div
-          style={{
-            position: 'fixed',
-            left: 12,
-            right: 12,
-            bottom: 78,
-            maxWidth: 656,
-            margin: '0 auto',
-            background: '#0c1627',
-            border: '1px solid #1e3352',
-            borderRadius: 18,
-            padding: '12px 14px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            boxShadow: '0 14px 36px rgba(0,0,0,0.65)',
-            zIndex: 40,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 22, fontWeight: 800, color: '#38bdf8', fontVariantNumeric: 'tabular-nums' }}>
-              {formatClock(secondsLeft || timerPreset)}
-            </span>
-            {[60, 90, 120].map((sec) => (
-              <button
-                key={sec}
-                type="button"
-                onClick={() => {
-                  setTimerPreset(sec);
-                  setSecondsLeft(sec);
-                  setTimerRunning(false);
-                }}
-                style={{
-                  background: timerPreset === sec ? '#1d3557' : '#111d30',
-                  border: '1px solid #263b5c',
-                  color: '#e2e8f0',
-                  borderRadius: 9,
-                  padding: '6px 9px',
-                  fontSize: 12,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                }}
-              >
-                {sec}&quot;
-              </button>
-            ))}
+      {/* Timer flottante */}
+      {(timerRunning || timerLeft > 0) && (
+        <div style={styles.timerBar}>
+          <div>
+            <div style={{ fontSize: 12, color: '#a1a1aa' }}>Recupero</div>
+            <div style={{ fontSize: 22, fontWeight: 700 }}>{formatTime(timerLeft)}</div>
           </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button
-              type="button"
-              onClick={() => {
-                if (secondsLeft <= 0) setSecondsLeft(timerPreset);
-                setTimerRunning((r) => !r);
-              }}
-              style={{
-                background: '#0ea5e9',
-                color: '#041726',
-                border: 0,
-                borderRadius: 11,
-                padding: '9px 16px',
-                fontWeight: 800,
-                fontSize: 14,
-                cursor: 'pointer',
-              }}
-            >
-              {timerRunning ? 'Pausa' : 'Avvia'}
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button onClick={() => setTimerLeft((t) => t + 15)} style={styles.smallBtn}>
+              +15s
             </button>
             <button
-              type="button"
               onClick={() => {
+                clearInterval(timerRef.current);
                 setTimerRunning(false);
-                setSecondsLeft(0);
-                setTimerVisible(false);
+                setTimerLeft(0);
               }}
-              aria-label="Chiudi timer"
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: 10,
-                background: '#132036',
-                border: '1px solid #24344d',
-                color: '#cbd5e1',
-                cursor: 'pointer',
-                fontWeight: 700,
-              }}
+              style={styles.smallBtn}
             >
-              ✕
+              Stop
             </button>
           </div>
+          {timerTotal > 0 && (
+            <div
+              style={{
+                position: 'absolute',
+                left: 0,
+                bottom: 0,
+                height: 3,
+                width: `${(timerLeft / timerTotal) * 100}%`,
+                background: '#22c55e',
+                transition: 'width 0.3s linear',
+              }}
+            />
+          )}
         </div>
       )}
 
-      <nav
-        style={{
-          position: 'fixed',
-          left: 0,
-          right: 0,
-          bottom: 0,
-          background: '#060c17',
-          borderTop: '1px solid #162236',
-          padding: '8px 12px 12px',
-          zIndex: 30,
-        }}
-      >
-        <div style={{ maxWidth: 656, margin: '0 auto', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-          <button
-            type="button"
-            onClick={() => setActiveTab('workout')}
-            style={{
-              padding: '11px 12px',
-              borderRadius: 12,
-              border: `1px solid ${activeTab === 'workout' ? '#0284c7' : 'transparent'}`,
-              background: activeTab === 'workout' ? '#0b2239' : 'transparent',
-              color: activeTab === 'workout' ? '#38bdf8' : '#94a3b8',
-              fontWeight: 700,
-              fontSize: 14,
-              cursor: 'pointer',
-            }}
-          >
-            📋 Allenamento
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('history')}
-            style={{
-              padding: '11px 12px',
-              borderRadius: 12,
-              border: `1px solid ${activeTab === 'history' ? '#0284c7' : 'transparent'}`,
-              background: activeTab === 'history' ? '#0b2239' : 'transparent',
-              color: activeTab === 'history' ? '#38bdf8' : '#94a3b8',
-              fontWeight: 700,
-              fontSize: 14,
-              cursor: 'pointer',
-            }}
-          >
-            📈 Storico
-          </button>
+      {/* Lightbox immagine */}
+      {lightbox && (
+        <div style={styles.lightbox} onClick={() => setLightbox(null)}>
+          <img src={lightbox.src} alt={lightbox.title} style={styles.lightboxImg} />
+          <div style={{ color: '#e4e4e7', marginTop: 10 }}>{lightbox.title}</div>
         </div>
-      </nav>
+      )}
+
+      {toast && <div style={styles.toast}>{toast}</div>}
     </div>
   );
 }
+
+// ── Stili dark mode mobile-first ─────────────────────────────────────────────
+const styles = {
+  page: {
+    minHeight: '100vh',
+    background: '#09090b',
+    color: '#f4f4f5',
+    fontFamily: 'system-ui, -apple-system, sans-serif',
+  },
+  header: {
+    position: 'sticky',
+    top: 0,
+    zIndex: 20,
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    padding: '12px 16px',
+    background: 'rgba(9,9,11,0.92)',
+    backdropFilter: 'blur(8px)',
+    borderBottom: '1px solid #27272a',
+  },
+  headerTitle: { fontSize: 16, fontWeight: 700 },
+  headerSub: { fontSize: 12, color: '#a1a1aa' },
+  container: { maxWidth: 520, margin: '0 auto', padding: 16 },
+  centerCard: {
+    maxWidth: 360,
+    margin: '18vh auto 0',
+    padding: 24,
+    background: '#18181b',
+    borderRadius: 16,
+    border: '1px solid #27272a',
+  },
+  brand: { margin: 0, fontSize: 26, fontWeight: 800 },
+  subtitle: { margin: '4px 0 20px', color: '#a1a1aa', fontSize: 13 },
+  form: { display: 'flex', flexDirection: 'column', gap: 12 },
+  input: {
+    padding: '12px 14px',
+    borderRadius: 10,
+    border: '1px solid #3f3f46',
+    background: '#09090b',
+    color: '#f4f4f5',
+    fontSize: 16,
+  },
+  error: { color: '#f87171', fontSize: 13 },
+  primaryBtn: {
+    padding: '14px 16px',
+    borderRadius: 12,
+    border: 'none',
+    background: '#22c55e',
+    color: '#052e16',
+    fontWeight: 700,
+    fontSize: 16,
+    cursor: 'pointer',
+  },
+  ghostBtn: {
+    padding: '8px 12px',
+    borderRadius: 10,
+    border: '1px solid #3f3f46',
+    background: 'transparent',
+    color: '#e4e4e7',
+    fontSize: 14,
+    cursor: 'pointer',
+  },
+  sectionTitle: { margin: '0 0 8px', fontSize: 20, fontWeight: 700 },
+  planList: { display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 },
+  planCard: {
+    textAlign: 'left',
+    padding: 16,
+    borderRadius: 14,
+    border: '1px solid #27272a',
+    background: '#18181b',
+    color: '#f4f4f5',
+    cursor: 'pointer',
+  },
+  planCode: { fontSize: 12, fontWeight: 700, color: '#22c55e', letterSpacing: 1 },
+  planTitle: { fontSize: 18, fontWeight: 700, marginTop: 4 },
+  planDesc: { fontSize: 13, color: '#a1a1aa', marginTop: 6, lineHeight: 1.4 },
+  planMeta: { fontSize: 12, color: '#71717a', marginTop: 10 },
+  exCard: {
+    marginTop: 14,
+    padding: 14,
+    borderRadius: 14,
+    border: '1px solid #27272a',
+    background: '#18181b',
+  },
+  exHeader: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  exName: { fontSize: 16, fontWeight: 700 },
+  exTarget: { fontSize: 13, color: '#a1a1aa', marginTop: 2 },
+  videoLink: {
+    fontSize: 12,
+    color: '#60a5fa',
+    textDecoration: 'none',
+    whiteSpace: 'nowrap',
+  },
+  exImage: {
+    width: '100%',
+    height: 190,
+    objectFit: 'cover',
+    borderRadius: 10,
+    marginTop: 10,
+    background: '#09090b',
+    cursor: 'zoom-in',
+  },
+  exNotes: {
+    marginTop: 8,
+    padding: '8px 10px',
+    borderRadius: 8,
+    background: '#27272a',
+    fontSize: 12,
+    color: '#d4d4d8',
+    lineHeight: 1.4,
+  },
+  setHeader: {
+    display: 'grid',
+    gridTemplateColumns: '32px 1fr 1fr 68px 44px',
+    gap: 6,
+    marginTop: 12,
+    marginBottom: 6,
+    fontSize: 11,
+    color: '#a1a1aa',
+    textAlign: 'center',
+  },
+  setRow: {
+    display: 'grid',
+    gridTemplateColumns: '32px 1fr 1fr 68px 44px',
+    gap: 6,
+    marginBottom: 6,
+    alignItems: 'center',
+  },
+  setNum: {
+    height: 40,
+    borderRadius: 8,
+    border: '1px solid #3f3f46',
+    background: '#09090b',
+    color: '#a1a1aa',
+    fontSize: 13,
+    cursor: 'pointer',
+  },
+  cellInput: {
+    height: 40,
+    width: '100%',
+    boxSizing: 'border-box',
+    borderRadius: 8,
+    border: '1px solid #3f3f46',
+    background: '#09090b',
+    color: '#f4f4f5',
+    textAlign: 'center',
+    fontSize: 15,
+  },
+  doneBtn: {
+    height: 40,
+    borderRadius: 8,
+    border: 'none',
+    fontWeight: 700,
+    fontSize: 16,
+    cursor: 'pointer',
+  },
+  exActions: { display: 'flex', gap: 8, marginTop: 8 },
+  smallBtn: {
+    padding: '8px 12px',
+    borderRadius: 8,
+    border: '1px solid #3f3f46',
+    background: '#27272a',
+    color: '#f4f4f5',
+    fontSize: 13,
+    cursor: 'pointer',
+  },
+  tagRow: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 },
+  tagBtn: {
+    padding: '5px 9px',
+    borderRadius: 999,
+    border: 'none',
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  textarea: {
+    width: '100%',
+    boxSizing: 'border-box',
+    marginTop: 10,
+    padding: '8px 10px',
+    borderRadius: 8,
+    border: '1px solid #3f3f46',
+    background: '#09090b',
+    color: '#f4f4f5',
+    fontSize: 13,
+    resize: 'vertical',
+  },
+  timerBar: {
+    position: 'fixed',
+    left: 12,
+    right: 12,
+    bottom: 12,
+    zIndex: 30,
+    maxWidth: 496,
+    margin: '0 auto',
+    padding: '12px 16px',
+    borderRadius: 14,
+    background: '#18181b',
+    border: '1px solid #3f3f46',
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  lightbox: {
+    position: 'fixed',
+    inset: 0,
+    zIndex: 50,
+    background: 'rgba(0,0,0,0.92)',
+    display: 'flex',
+    flexDirection: 'column',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 16,
+  },
+  lightboxImg: { maxWidth: '100%', maxHeight: '80vh', borderRadius: 12 },
+  toast: {
+    position: 'fixed',
+    top: 64,
+    left: '50%',
+    transform: 'translateX(-50%)',
+    zIndex: 40,
+    padding: '10px 16px',
+    borderRadius: 999,
+    background: '#22c55e',
+    color: '#052e16',
+    fontWeight: 700,
+    fontSize: 13,
+    boxShadow: '0 6px 20px rgba(0,0,0,0.4)',
+  },
+};
