@@ -1,4 +1,7 @@
 {
+  "id": "day-a",
+  "cycle": "default",
+  "code": "GIORNO A",
   "name": "Giorno A: Petto & Bicipiti + Core",
   "description": "Focus ipertrofia controllata con attenzione a spalla destra e zona lombare.",
   "exercises": [
