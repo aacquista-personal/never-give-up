@@ -3,6 +3,31 @@ import seed from './data/seed.json';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { enqueueSession, getQueue, loadDraft, removeFromQueue, saveDraft } from './lib/storage';
 
+const EMPTY_SET = { weight: '', reps: '', rir: '', done: false };
+const FALLBACK_SVG =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="240" viewBox="0 0 640 240">
+      <rect width="640" height="240" fill="#09090b"/>
+      <rect x="16" y="16" width="608" height="208" rx="12" fill="#18181b" stroke="#27272a"/>
+      <text x="320" y="128" fill="#a1a1aa" font-family="system-ui,sans-serif" font-size="18" text-anchor="middle">
+        Immagine esercizio non ancora caricata
+      </text>
+    </svg>`
+  );
+
+function getYouTubeThumb(url) {
+  if (!url) return '';
+  const match = url.match(/(?:v=|youtu\.be\/|embed\/)([A-Za-z0-9_-]{11})/);
+  return match ? `https://img.youtube.com/vi/${match[1]}/hqdefault.jpg` : '';
+}
+
+function getExerciseImage(ex) {
+  if (ex?.image_url && ex.image_url.trim()) return ex.image_url.trim();
+  const yt = getYouTubeThumb(ex?.video_url);
+  return yt || FALLBACK_SVG;
+}
+
 function playBeep() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -25,6 +50,14 @@ function playBeep() {
   }
 }
 
+function normalizeRows(rawRows, targetSets) {
+  if (Array.isArray(rawRows) && rawRows.length > 0) {
+    return rawRows.map((r) => ({ ...EMPTY_SET, ...(r || {}) }));
+  }
+  const count = Math.max(1, Number(targetSets) || 1);
+  return Array.from({ length: count }, () => ({ ...EMPTY_SET }));
+}
+
 export default function App() {
   const [draft, setDraft] = useState(() => loadDraft());
   const [secondsLeft, setSecondsLeft] = useState(0);
@@ -35,6 +68,7 @@ export default function App() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authMsg, setAuthMsg] = useState('');
+  const [zoomImage, setZoomImage] = useState(null);
   const intervalRef = useRef(null);
 
   const exercises = seed.exercises || [];
@@ -83,28 +117,46 @@ export default function App() {
   }, [secondsLeft]);
 
   const totalSetsCompleted = useMemo(() => {
-    return Object.values(draft).reduce((acc, exSets) => {
-      if (!Array.isArray(exSets)) return acc;
-      return acc + exSets.filter((s) => s && s.done).length;
+    return exercises.reduce((acc, ex, exIdx) => {
+      const rows = normalizeRows(draft[exIdx], ex.target_sets);
+      return acc + rows.filter((s) => s.done).length;
     }, 0);
-  }, [draft]);
+  }, [draft, exercises]);
 
   function updateSet(exIdx, setIdx, field, value) {
     setDraft((prev) => {
       const ex = exercises[exIdx];
-      const currentRows = Array.isArray(prev[exIdx])
-        ? [...prev[exIdx]]
-        : Array.from({ length: ex.target_sets }, () => ({ weight: '', reps: '', rir: '', done: false }));
-      currentRows[setIdx] = { ...(currentRows[setIdx] || {}), [field]: value };
+      const currentRows = [...normalizeRows(prev[exIdx], ex.target_sets)];
+      currentRows[setIdx] = { ...(currentRows[setIdx] || EMPTY_SET), [field]: value };
+      return { ...prev, [exIdx]: currentRows };
+    });
+  }
+
+  function addSet(exIdx) {
+    setDraft((prev) => {
+      const ex = exercises[exIdx];
+      const currentRows = [...normalizeRows(prev[exIdx], ex.target_sets)];
+      const lastRow = currentRows[currentRows.length - 1];
+      const nextRow = lastRow
+        ? { weight: lastRow.weight || '', reps: lastRow.reps || '', rir: lastRow.rir || '', done: false }
+        : { ...EMPTY_SET };
+      return { ...prev, [exIdx]: [...currentRows, nextRow] };
+    });
+  }
+
+  function removeSet(exIdx) {
+    setDraft((prev) => {
+      const ex = exercises[exIdx];
+      const currentRows = [...normalizeRows(prev[exIdx], ex.target_sets)];
+      if (currentRows.length <= 1) return prev;
+      currentRows.pop();
       return { ...prev, [exIdx]: currentRows };
     });
   }
 
   function toggleDone(exIdx, setIdx) {
     const ex = exercises[exIdx];
-    const currentRows = Array.isArray(draft[exIdx])
-      ? [...draft[exIdx]]
-      : Array.from({ length: ex.target_sets }, () => ({ weight: '', reps: '', rir: '', done: false }));
+    const currentRows = normalizeRows(draft[exIdx], ex.target_sets);
     const nextDone = !currentRows[setIdx]?.done;
     updateSet(exIdx, setIdx, 'done', nextDone);
     if (nextDone && ex.rest_seconds) {
@@ -151,7 +203,7 @@ export default function App() {
 
       const rows = [];
       item.payload.exercises.forEach((ex, exIdx) => {
-        const sets = item.payload.draft[exIdx] || [];
+        const sets = normalizeRows(item.payload.draft[exIdx], ex.target_sets);
         sets.forEach((s, sIdx) => {
           if (s?.done || s?.weight || s?.reps) {
             rows.push({
@@ -178,10 +230,14 @@ export default function App() {
   }, [isOnline, user]);
 
   function finishSession() {
+    const normalizedDraft = {};
+    exercises.forEach((ex, idx) => {
+      normalizedDraft[idx] = normalizeRows(draft[idx], ex.target_sets);
+    });
     enqueueSession({
       workoutName: seed.name,
       exercises,
-      draft,
+      draft: normalizedDraft,
     });
     setQueueCount(getQueue().length);
     setStatusMsg('Sessione salvata in coda locale. Se sei connesso e autenticato parte il sync su Supabase.');
@@ -189,7 +245,7 @@ export default function App() {
   }
 
   return (
-    <div style={{ maxWidth: 680, margin: '0 auto', padding: '16px 14px 110px' }}>
+    <div style={{ maxWidth: 720, margin: '0 auto', padding: '16px 14px 110px' }}>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 20 }}>Never give up - Gym Tracker</h1>
@@ -207,6 +263,7 @@ export default function App() {
             padding: '10px 14px',
             fontWeight: 700,
             cursor: 'pointer',
+            flexShrink: 0,
           }}
         >
           Salva sessione
@@ -230,7 +287,7 @@ export default function App() {
                 placeholder="Email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                style={{ flex: '1 1 180px', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 10px', color: '#fff' }}
+                style={{ flex: '1 1 180px', minWidth: 0, background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 10px', color: '#fff' }}
               />
               <input
                 type="password"
@@ -238,7 +295,7 @@ export default function App() {
                 placeholder="Password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                style={{ flex: '1 1 140px', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 10px', color: '#fff' }}
+                style={{ flex: '1 1 140px', minWidth: 0, background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 10px', color: '#fff' }}
               />
               <button type="submit" style={{ background: '#3b82f6', color: '#fff', border: 0, borderRadius: 8, padding: '8px 12px', fontWeight: 600, cursor: 'pointer' }}>
                 Accedi
@@ -266,16 +323,89 @@ export default function App() {
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {exercises.map((ex, exIdx) => {
-          const rows = Array.from({ length: ex.target_sets }, (_, i) => draft[exIdx]?.[i] || { weight: '', reps: '', rir: '', done: false });
+          const rows = normalizeRows(draft[exIdx], ex.target_sets);
+          const imgSrc = getExerciseImage(ex);
+
           return (
             <section
               key={ex.name}
               style={{ background: '#18181b', border: '1px solid #27272a', borderRadius: 14, padding: 14 }}
             >
-              <div style={{ fontWeight: 700, fontSize: 15 }}>{exIdx + 1}. {ex.name}</div>
-              <div style={{ fontSize: 12, color: '#a1a1aa', marginTop: 4 }}>
-                Target: {ex.target_sets} × {ex.target_reps} · Rec: {ex.rest_seconds}&quot;
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 15 }}>{exIdx + 1}. {ex.name}</div>
+                  <div style={{ fontSize: 12, color: '#a1a1aa', marginTop: 4 }}>
+                    Target: {ex.target_sets} × {ex.target_reps} · Serie attive: {rows.length} · Rec: {ex.rest_seconds}&quot;
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    onClick={() => removeSet(exIdx)}
+                    disabled={rows.length <= 1}
+                    style={{
+                      background: rows.length <= 1 ? '#18181b' : '#27272a',
+                      color: rows.length <= 1 ? '#52525b' : '#f4f4f5',
+                      border: '1px solid #3f3f46',
+                      borderRadius: 8,
+                      padding: '6px 10px',
+                      fontWeight: 700,
+                      cursor: rows.length <= 1 ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    - Serie
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => addSet(exIdx)}
+                    style={{
+                      background: '#27272a',
+                      color: '#86efac',
+                      border: '1px solid #3f3f46',
+                      borderRadius: 8,
+                      padding: '6px 10px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    + Serie
+                  </button>
+                </div>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setZoomImage({ src: imgSrc, title: ex.name })}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  padding: 0,
+                  marginTop: 10,
+                  border: '1px solid #27272a',
+                  borderRadius: 10,
+                  overflow: 'hidden',
+                  background: '#09090b',
+                  cursor: 'zoom-in',
+                }}
+              >
+                <img
+                  src={imgSrc}
+                  alt={ex.name}
+                  loading="lazy"
+                  onError={(e) => {
+                    if (e.currentTarget.src !== FALLBACK_SVG) {
+                      e.currentTarget.src = FALLBACK_SVG;
+                    }
+                  }}
+                  style={{
+                    display: 'block',
+                    width: '100%',
+                    maxHeight: 220,
+                    objectFit: 'cover',
+                  }}
+                />
+              </button>
+
               {ex.notes && (
                 <div style={{ fontSize: 12, color: '#d4d4d8', background: '#09090b', padding: 8, borderRadius: 8, marginTop: 8 }}>
                   {ex.notes}
@@ -289,13 +419,31 @@ export default function App() {
                 </div>
               )}
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '36px minmax(0, 1fr) minmax(0, 1fr) 68px 44px',
+                  gap: 6,
+                  marginTop: 12,
+                  fontSize: 11,
+                  color: '#a1a1aa',
+                  padding: '0 2px',
+                }}
+              >
+                <span>Serie</span>
+                <span>Kg</span>
+                <span>Rip</span>
+                <span>RIR</span>
+                <span style={{ textAlign: 'center' }}>OK</span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
                 {rows.map((row, sIdx) => (
                   <div
                     key={sIdx}
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '36px 1fr 1fr 64px 44px',
+                      gridTemplateColumns: '36px minmax(0, 1fr) minmax(0, 1fr) 68px 44px',
                       gap: 6,
                       alignItems: 'center',
                     }}
@@ -307,23 +455,24 @@ export default function App() {
                       placeholder="Kg"
                       value={row.weight}
                       onChange={(e) => updateSet(exIdx, sIdx, 'weight', e.target.value)}
-                      style={{ background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff', width: '100%' }}
+                      style={{ minWidth: 0, width: '100%', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff' }}
                     />
                     <input
                       type="number"
                       placeholder="Rip"
                       value={row.reps}
                       onChange={(e) => updateSet(exIdx, sIdx, 'reps', e.target.value)}
-                      style={{ background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff', width: '100%' }}
+                      style={{ minWidth: 0, width: '100%', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff' }}
                     />
                     <input
                       type="number"
                       placeholder="RIR"
                       value={row.rir}
                       onChange={(e) => updateSet(exIdx, sIdx, 'rir', e.target.value)}
-                      style={{ background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff', width: '100%' }}
+                      style={{ minWidth: 0, width: '100%', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff' }}
                     />
                     <button
+                      type="button"
                       onClick={() => toggleDone(exIdx, sIdx)}
                       aria-label={`Completa serie ${sIdx + 1}`}
                       style={{
@@ -346,6 +495,41 @@ export default function App() {
         })}
       </div>
 
+      {zoomImage && (
+        <div
+          onClick={() => setZoomImage(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.85)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            zIndex: 50,
+          }}
+        >
+          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 760, width: '100%' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 12 }}>
+              <strong style={{ fontSize: 14 }}>{zoomImage.title}</strong>
+              <button
+                type="button"
+                onClick={() => setZoomImage(null)}
+                style={{ background: '#27272a', color: '#fff', border: 0, borderRadius: 8, padding: '6px 12px', cursor: 'pointer' }}
+              >
+                Chiudi
+              </button>
+            </div>
+            <img
+              src={zoomImage.src}
+              alt={zoomImage.title}
+              style={{ width: '100%', maxHeight: '78vh', objectFit: 'contain', borderRadius: 12, background: '#09090b' }}
+            />
+          </div>
+        </div>
+      )}
+
       {secondsLeft > 0 && (
         <div
           style={{
@@ -353,7 +537,7 @@ export default function App() {
             left: 12,
             right: 12,
             bottom: 12,
-            maxWidth: 656,
+            maxWidth: 696,
             margin: '0 auto',
             background: '#18181b',
             border: '1px solid #22c55e',
