@@ -1,47 +1,32 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createClient } from '@supabase/supabase-js';
 
-// ── Caricamento automatico di tutte le cartelle in src/data/<ciclo>/day-*.json
+// ── Template locali in src/data/<ciclo>/day-*.json (usati per l'import iniziale)
 const DEFAULT_CYCLE = '2026-12-29_ipertrofia';
 
-const cycleModules = import.meta.glob('./data/*/day-*.json', {
+const seedModules = import.meta.glob('./data/*/day-*.json', {
   eager: true,
 });
 
-const { CYCLES, PLANS_BY_CYCLE } = Object.entries(cycleModules)
+const SEED_PLANS = Object.entries(seedModules)
   .sort(([a], [b]) => a.localeCompare(b))
-  .reduce(
-    (acc, [path, mod]) => {
-      // path es: "./data/2026-12-29_ipertrofia/day-a.json"
-      const parts = path.split('/');
-      const cycleName = parts[2];
-      const fileName = parts[3] || '';
-      const fallbackId = fileName.replace('.json', '');
-      const data = mod.default || mod;
+  .map(([path, mod], idx) => {
+    const parts = path.split('/');
+    const cycleSlug = parts[2] || DEFAULT_CYCLE;
+    const fileName = parts[3] || `day-${idx + 1}.json`;
+    const fallbackKey = fileName.replace('.json', '');
+    const data = mod.default || mod;
 
-      if (!acc.PLANS_BY_CYCLE[cycleName]) {
-        acc.PLANS_BY_CYCLE[cycleName] = [];
-        acc.CYCLES.push(cycleName);
-      }
-
-      acc.PLANS_BY_CYCLE[cycleName].push({
-        id: data.id || fallbackId,
-        cycle: cycleName,
-        code: data.code || fallbackId.replace('-', ' ').toUpperCase(),
-        title: data.name || data.title || fallbackId,
-        description: data.description || '',
-        exercises: Array.isArray(data.exercises) ? data.exercises : [],
-      });
-
-      return acc;
-    },
-    { CYCLES: [], PLANS_BY_CYCLE: {} }
-  );
-
-// Ordina i cicli dal più recente al più vecchio (formato YYYY-MM-DD_...)
-CYCLES.sort((a, b) => b.localeCompare(a));
-
-const INITIAL_CYCLE = CYCLES.includes(DEFAULT_CYCLE) ? DEFAULT_CYCLE : CYCLES[0] || '';
+    return {
+      cycle_slug: cycleSlug,
+      plan_key: data.id || fallbackKey,
+      code: data.code || fallbackKey.replace('-', ' ').toUpperCase(),
+      title: data.name || data.title || fallbackKey,
+      description: data.description || '',
+      exercises: Array.isArray(data.exercises) ? data.exercises : [],
+      sort_order: idx + 1,
+    };
+  });
 
 // ── Supabase client ──────────────────────────────────────────────────────────
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
@@ -49,8 +34,9 @@ const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
 // ── Utility ──────────────────────────────────────────────────────────────────
-const draftKey = (cycle, planId) => `ngu_draft_${cycle}_${planId}`;
-const QUEUE_KEY = 'ngu_offline_queue_v1';
+const draftKey = (userId, cycle, planKey) =>
+  `ngu_draft_${userId}_${cycle}_${planKey}`;
+const QUEUE_KEY = 'ngu_offline_queue_v2';
 
 const getYouTubeId = (url = '') => {
   const m = url.match(/(?:v=|youtu\.be\/|embed\/)([A-Za-z0-9_-]{11})/);
@@ -102,12 +88,19 @@ const NOTE_TAGS = ['Spalla destra', 'Epitroclea', 'Lombari', 'Carico ok', 'Aumen
 export default function App() {
   const [session, setSession] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authInfo, setAuthInfo] = useState('');
 
-  const [selectedCycle, setSelectedCycle] = useState(INITIAL_CYCLE);
-  const [selectedPlanId, setSelectedPlanId] = useState(null);
+  // Schede caricate da Supabase per l'utente corrente
+  const [remotePlans, setRemotePlans] = useState([]);
+  const [plansLoading, setPlansLoading] = useState(false);
+  const [importingSeeds, setImportingSeeds] = useState(false);
+
+  const [selectedCycle, setSelectedCycle] = useState('');
+  const [selectedPlanKey, setSelectedPlanKey] = useState(null);
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState('');
@@ -120,21 +113,116 @@ export default function App() {
   const [timerRunning, setTimerRunning] = useState(false);
   const timerRef = useRef(null);
 
+  const userId = session?.user?.id || null;
+
+  // Raggruppa le schede Supabase per ciclo
+  const { cycles, plansByCycle } = useMemo(() => {
+    const grouped = {};
+    remotePlans.forEach((row) => {
+      const c = row.cycle_slug || DEFAULT_CYCLE;
+      if (!grouped[c]) grouped[c] = [];
+      grouped[c].push({
+        id: row.plan_key,
+        db_id: row.id,
+        cycle: c,
+        code: row.code,
+        title: row.title,
+        description: row.description || '',
+        exercises: Array.isArray(row.exercises) ? row.exercises : [],
+        sort_order: row.sort_order ?? 0,
+      });
+    });
+
+    const sortedCycles = Object.keys(grouped).sort((a, b) => b.localeCompare(a));
+    sortedCycles.forEach((c) => {
+      grouped[c].sort((a, b) => (a.sort_order - b.sort_order) || a.id.localeCompare(b.id));
+    });
+
+    return { cycles: sortedCycles, plansByCycle: grouped };
+  }, [remotePlans]);
+
   const cyclePlans = useMemo(
-    () => PLANS_BY_CYCLE[selectedCycle] || [],
-    [selectedCycle]
+    () => plansByCycle[selectedCycle] || [],
+    [plansByCycle, selectedCycle]
   );
 
   const selectedPlan = useMemo(
-    () => cyclePlans.find((p) => p.id === selectedPlanId) || null,
-    [cyclePlans, selectedPlanId]
+    () => cyclePlans.find((p) => p.id === selectedPlanKey) || null,
+    [cyclePlans, selectedPlanKey]
   );
 
   // ── Toast helper ───────────────────────────────────────────────────────────
-  const showToast = (msg) => {
+  const showToast = useCallback((msg) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 2600);
-  };
+    setTimeout(() => setToast(''), 2800);
+  }, []);
+
+  // ── Caricamento schede dell'utente da Supabase ─────────────────────────────
+  const fetchUserPlans = useCallback(async (uid) => {
+    if (!supabase || !uid) return;
+    setPlansLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('workout_plans')
+        .select('*')
+        .eq('user_id', uid)
+        .order('cycle_slug', { ascending: false })
+        .order('sort_order', { ascending: true });
+
+      if (error) throw error;
+      const rows = data || [];
+      setRemotePlans(rows);
+
+      if (rows.length > 0) {
+        const availableCycles = [...new Set(rows.map((r) => r.cycle_slug))].sort((a, b) =>
+          b.localeCompare(a)
+        );
+        setSelectedCycle((prev) =>
+          prev && availableCycles.includes(prev) ? prev : availableCycles[0]
+        );
+      } else {
+        setSelectedCycle('');
+      }
+    } catch (err) {
+      showToast('Errore caricamento schede: ' + (err?.message || 'rete'));
+    } finally {
+      setPlansLoading(false);
+    }
+  }, [showToast]);
+
+  // ── Sincronizza coda offline SOLO per l'utente corrente ────────────────────
+  const flushOfflineQueue = useCallback(async (uid) => {
+    if (!supabase || !navigator.onLine || !uid) return;
+    try {
+      const raw = localStorage.getItem(QUEUE_KEY);
+      if (!raw) return;
+      const queue = JSON.parse(raw);
+      if (!Array.isArray(queue) || queue.length === 0) return;
+
+      const remaining = [];
+      let syncedCount = 0;
+
+      for (const item of queue) {
+        if (item.user_id !== uid) {
+          remaining.push(item);
+          continue;
+        }
+        const { error } = await supabase.from('workouts').insert(item);
+        if (error) {
+          remaining.push(item);
+        } else {
+          syncedCount += 1;
+        }
+      }
+
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(remaining));
+      if (syncedCount > 0) {
+        showToast(`${syncedCount} allenamento/i offline sincronizzati`);
+      }
+    } catch {
+      // ignora errori di parsing
+    }
+  }, [showToast]);
 
   // ── Auth listener ──────────────────────────────────────────────────────────
   useEffect(() => {
@@ -148,15 +236,28 @@ export default function App() {
     });
     const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
       setSession(newSession);
+      if (!newSession) {
+        setRemotePlans([]);
+        setSelectedCycle('');
+        setSelectedPlanKey(null);
+        setDraft(null);
+      }
     });
     return () => listener?.subscription?.unsubscribe();
   }, []);
 
-  // ── Online/offline + sync coda ─────────────────────────────────────────────
+  // ── Quando cambia utente loggato, carica schede e sincronizza coda ─────────
+  useEffect(() => {
+    if (!userId) return;
+    fetchUserPlans(userId);
+    flushOfflineQueue(userId);
+  }, [userId, fetchUserPlans, flushOfflineQueue]);
+
+  // ── Online / offline ───────────────────────────────────────────────────────
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
-      flushOfflineQueue();
+      if (userId) flushOfflineQueue(userId);
     };
     const onOffline = () => setIsOnline(false);
     window.addEventListener('online', onOnline);
@@ -165,38 +266,18 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, []);
+  }, [userId, flushOfflineQueue]);
 
-  const flushOfflineQueue = async () => {
-    if (!supabase || !navigator.onLine) return;
-    try {
-      const raw = localStorage.getItem(QUEUE_KEY);
-      if (!raw) return;
-      const queue = JSON.parse(raw);
-      if (!Array.isArray(queue) || queue.length === 0) return;
-
-      const remaining = [];
-      for (const item of queue) {
-        const { error } = await supabase.from('workouts').insert(item);
-        if (error) remaining.push(item);
-      }
-      localStorage.setItem(QUEUE_KEY, JSON.stringify(remaining));
-      if (remaining.length === 0) {
-        showToast('Allenamenti offline sincronizzati');
-      }
-    } catch {
-      // ignora errori di parsing
-    }
-  };
-
-  // ── Caricamento bozza quando cambi scheda o ciclo ──────────────────────────
+  // ── Caricamento bozza quando cambi scheda / ciclo / utente ─────────────────
   useEffect(() => {
-    if (!selectedPlan) {
+    if (!selectedPlan || !userId) {
       setDraft(null);
       return;
     }
     try {
-      const saved = localStorage.getItem(draftKey(selectedPlan.cycle, selectedPlan.id));
+      const saved = localStorage.getItem(
+        draftKey(userId, selectedPlan.cycle, selectedPlan.id)
+      );
       if (saved) {
         setDraft(JSON.parse(saved));
         return;
@@ -205,20 +286,20 @@ export default function App() {
       // fallback a bozza vuota
     }
     setDraft(createEmptyDraft(selectedPlan));
-  }, [selectedPlan]);
+  }, [selectedPlan, userId]);
 
   // ── Salvataggio automatico bozza locale ────────────────────────────────────
   useEffect(() => {
-    if (!selectedPlan || !draft) return;
+    if (!selectedPlan || !draft || !userId) return;
     try {
       localStorage.setItem(
-        draftKey(selectedPlan.cycle, selectedPlan.id),
+        draftKey(userId, selectedPlan.cycle, selectedPlan.id),
         JSON.stringify(draft)
       );
     } catch {
       // storage pieno
     }
-  }, [selectedPlan, draft]);
+  }, [selectedPlan, draft, userId]);
 
   // ── Rest timer effect ──────────────────────────────────────────────────────
   useEffect(() => {
@@ -247,7 +328,7 @@ export default function App() {
       });
     }, 1000);
     return () => clearInterval(timerRef.current);
-  }, [timerRunning]);
+  }, [timerRunning, showToast]);
 
   const startRest = (seconds) => {
     clearInterval(timerRef.current);
@@ -257,20 +338,65 @@ export default function App() {
   };
 
   // ── Azioni Auth ────────────────────────────────────────────────────────────
-  const handleLogin = async (e) => {
+  const handleAuthSubmit = async (e) => {
     e.preventDefault();
     setAuthError('');
+    setAuthInfo('');
     if (!supabase) {
       setAuthError('Supabase non configurato (.env mancante).');
       return;
     }
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) setAuthError(error.message);
+
+    if (authMode === 'login') {
+      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) setAuthError(error.message);
+      return;
+    }
+
+    const { data, error } = await supabase.auth.signUp({
+      email,
+      password,
+      options: {
+        emailRedirectTo: window.location.origin,
+      },
+    });
+    if (error) {
+      setAuthError(error.message);
+    } else if (!data?.session) {
+      setAuthInfo('Account creato! Controlla la tua email per confermare l’iscrizione.');
+    }
   };
 
   const handleLogout = async () => {
     if (supabase) await supabase.auth.signOut();
-    setSelectedPlanId(null);
+    setSelectedPlanKey(null);
+    setSelectedCycle('');
+  };
+
+  // ── Importa i template locali in workout_plans per l'utente corrente ───────
+  const handleImportSeedPlans = async () => {
+    if (!supabase || !userId) return;
+    if (SEED_PLANS.length === 0) {
+      showToast('Nessun template trovato in src/data/');
+      return;
+    }
+    setImportingSeeds(true);
+    try {
+      const rows = SEED_PLANS.map((p) => ({
+        ...p,
+        user_id: userId,
+      }));
+      const { error } = await supabase
+        .from('workout_plans')
+        .upsert(rows, { onConflict: 'user_id,cycle_slug,plan_key' });
+      if (error) throw error;
+      showToast('Schede base importate nel tuo account!');
+      await fetchUserPlans(userId);
+    } catch (err) {
+      showToast('Errore import: ' + (err?.message || 'riprova'));
+    } finally {
+      setImportingSeeds(false);
+    }
   };
 
   // ── Azioni su serie / note / tag ───────────────────────────────────────────
@@ -337,10 +463,10 @@ export default function App() {
 
   // ── Salvataggio sessione (online o coda offline) ───────────────────────────
   const handleSaveWorkout = async () => {
-    if (!selectedPlan || !draft) return;
+    if (!selectedPlan || !draft || !userId) return;
     setSaving(true);
     const payload = {
-      user_id: session?.user?.id || null,
+      user_id: userId,
       plan_id: selectedPlan.id,
       cycle: selectedPlan.cycle,
       title: selectedPlan.title,
@@ -359,7 +485,7 @@ export default function App() {
         localStorage.setItem(QUEUE_KEY, JSON.stringify(existing));
         showToast('Salvato offline — verrà sincronizzato appena torni online');
       }
-      localStorage.removeItem(draftKey(selectedPlan.cycle, selectedPlan.id));
+      localStorage.removeItem(draftKey(userId, selectedPlan.cycle, selectedPlan.id));
       setDraft(createEmptyDraft(selectedPlan));
     } catch {
       const existing = JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]');
@@ -380,16 +506,48 @@ export default function App() {
     );
   }
 
-  // ── Rendering: Login ───────────────────────────────────────────────────────
+  // ── Rendering: Login / Registrazione ───────────────────────────────────────
   if (!session) {
     return (
       <div style={styles.page}>
         <div style={styles.centerCard}>
           <h1 style={styles.brand}>Never give up</h1>
-          <p style={styles.subtitle}>
-            Gym Tracker {selectedCycle ? `· ${formatCycleLabel(selectedCycle)}` : ''}
-          </p>
-          <form onSubmit={handleLogin} style={styles.form}>
+          <p style={styles.subtitle}>Gym Tracker · Area personale</p>
+
+          <div style={styles.authToggle}>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('login');
+                setAuthError('');
+                setAuthInfo('');
+              }}
+              style={{
+                ...styles.authTab,
+                background: authMode === 'login' ? '#27272a' : 'transparent',
+                color: authMode === 'login' ? '#f4f4f5' : '#a1a1aa',
+              }}
+            >
+              Accedi
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('signup');
+                setAuthError('');
+                setAuthInfo('');
+              }}
+              style={{
+                ...styles.authTab,
+                background: authMode === 'signup' ? '#27272a' : 'transparent',
+                color: authMode === 'signup' ? '#f4f4f5' : '#a1a1aa',
+              }}
+            >
+              Registrati
+            </button>
+          </div>
+
+          <form onSubmit={handleAuthSubmit} style={styles.form}>
             <input
               type="email"
               placeholder="Email"
@@ -400,15 +558,17 @@ export default function App() {
             />
             <input
               type="password"
-              placeholder="Password"
+              placeholder="Password (min. 6 caratteri)"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               style={styles.input}
               required
+              minLength={6}
             />
             {authError && <div style={styles.error}>{authError}</div>}
+            {authInfo && <div style={styles.info}>{authInfo}</div>}
             <button type="submit" style={styles.primaryBtn}>
-              Accedi
+              {authMode === 'login' ? 'Accedi' : 'Crea account'}
             </button>
           </form>
         </div>
@@ -424,7 +584,7 @@ export default function App() {
           <div>
             <div style={styles.headerTitle}>Never give up</div>
             <div style={styles.headerSub}>
-              {selectedCycle ? formatCycleLabel(selectedCycle) : 'Nessun ciclo trovato'}
+              {session.user?.email} · {isOnline ? 'Online' : 'Offline'}
             </div>
           </div>
           <button onClick={handleLogout} style={styles.ghostBtn}>
@@ -433,51 +593,71 @@ export default function App() {
         </header>
 
         <main style={styles.container}>
-          {CYCLES.length > 1 && (
-            <div style={styles.cyclePickerWrap}>
-              <label htmlFor="cycle-select" style={styles.cycleLabel}>
-                Ciclo / cartella schede
-              </label>
-              <select
-                id="cycle-select"
-                value={selectedCycle}
-                onChange={(e) => {
-                  setSelectedCycle(e.target.value);
-                  setSelectedPlanId(null);
-                }}
-                style={styles.cycleSelect}
+          {plansLoading ? (
+            <div style={styles.planDesc}>Caricamento delle tue schede…</div>
+          ) : remotePlans.length === 0 ? (
+            <div style={styles.emptyCard}>
+              <h2 style={styles.sectionTitle}>Nessuna scheda nel tuo account</h2>
+              <p style={styles.planDesc}>
+                Puoi importare i template base nel tuo profilo personale e poi
+                personalizzarli liberamente senza influenzare gli altri utenti.
+              </p>
+              <button
+                onClick={handleImportSeedPlans}
+                disabled={importingSeeds}
+                style={{ ...styles.primaryBtn, width: '100%', marginTop: 14 }}
               >
-                {CYCLES.map((cycle) => (
-                  <option key={cycle} value={cycle}>
-                    {formatCycleLabel(cycle)}
-                  </option>
-                ))}
-              </select>
+                {importingSeeds
+                  ? 'Importazione…'
+                  : `Importa schede base (${SEED_PLANS.length})`}
+              </button>
             </div>
-          )}
+          ) : (
+            <>
+              {cycles.length > 1 && (
+                <div style={styles.cyclePickerWrap}>
+                  <label htmlFor="cycle-select" style={styles.cycleLabel}>
+                    Ciclo schede
+                  </label>
+                  <select
+                    id="cycle-select"
+                    value={selectedCycle}
+                    onChange={(e) => {
+                      setSelectedCycle(e.target.value);
+                      setSelectedPlanKey(null);
+                    }}
+                    style={styles.cycleSelect}
+                  >
+                    {cycles.map((cycle) => (
+                      <option key={cycle} value={cycle}>
+                        {formatCycleLabel(cycle)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
-          <h2 style={styles.sectionTitle}>Scegli scheda</h2>
-          <div style={styles.planList}>
-            {cyclePlans.length === 0 ? (
-              <div style={styles.planDesc}>
-                Nessun file <code>day-*.json</code> trovato in{' '}
-                <code>src/data/{selectedCycle}/</code>.
+              <h2 style={styles.sectionTitle}>Scegli scheda</h2>
+              <div style={styles.planList}>
+                {cyclePlans.map((plan) => (
+                  <button
+                    key={`${plan.cycle}-${plan.id}`}
+                    onClick={() => setSelectedPlanKey(plan.id)}
+                    style={styles.planCard}
+                  >
+                    <div style={styles.planCode}>{plan.code}</div>
+                    <div style={styles.planTitle}>{plan.title}</div>
+                    {plan.description && (
+                      <div style={styles.planDesc}>{plan.description}</div>
+                    )}
+                    <div style={styles.planMeta}>
+                      {plan.exercises.length} esercizi · {formatCycleLabel(plan.cycle)}
+                    </div>
+                  </button>
+                ))}
               </div>
-            ) : (
-              cyclePlans.map((plan) => (
-                <button
-                  key={`${plan.cycle}-${plan.id}`}
-                  onClick={() => setSelectedPlanId(plan.id)}
-                  style={styles.planCard}
-                >
-                  <div style={styles.planCode}>{plan.code}</div>
-                  <div style={styles.planTitle}>{plan.title}</div>
-                  {plan.description && <div style={styles.planDesc}>{plan.description}</div>}
-                  <div style={styles.planMeta}>{plan.exercises.length} esercizi</div>
-                </button>
-              ))
-            )}
-          </div>
+            </>
+          )}
         </main>
         {toast && <div style={styles.toast}>{toast}</div>}
       </div>
@@ -488,7 +668,7 @@ export default function App() {
   return (
     <div style={styles.page}>
       <header style={styles.header}>
-        <button onClick={() => setSelectedPlanId(null)} style={styles.ghostBtn}>
+        <button onClick={() => setSelectedPlanKey(null)} style={styles.ghostBtn}>
           ← Schede
         </button>
         <div style={{ textAlign: 'right' }}>
@@ -501,7 +681,9 @@ export default function App() {
 
       <main style={{ ...styles.container, paddingBottom: 140 }}>
         <h2 style={styles.sectionTitle}>{selectedPlan.title}</h2>
-        {selectedPlan.description && <p style={styles.planDesc}>{selectedPlan.description}</p>}
+        {selectedPlan.description && (
+          <p style={styles.planDesc}>{selectedPlan.description}</p>
+        )}
 
         {draft &&
           selectedPlan.exercises.map((ex, exIdx) => {
@@ -739,14 +921,38 @@ const styles = {
   container: { maxWidth: 520, margin: '0 auto', padding: 16 },
   centerCard: {
     maxWidth: 360,
-    margin: '18vh auto 0',
+    margin: '14vh auto 0',
     padding: 24,
     background: '#18181b',
     borderRadius: 16,
     border: '1px solid #27272a',
   },
+  emptyCard: {
+    padding: 20,
+    borderRadius: 14,
+    border: '1px solid #27272a',
+    background: '#18181b',
+  },
   brand: { margin: 0, fontSize: 26, fontWeight: 800 },
-  subtitle: { margin: '4px 0 20px', color: '#a1a1aa', fontSize: 13 },
+  subtitle: { margin: '4px 0 16px', color: '#a1a1aa', fontSize: 13 },
+  authToggle: {
+    display: 'grid',
+    gridTemplateColumns: '1fr 1fr',
+    gap: 6,
+    padding: 4,
+    borderRadius: 10,
+    background: '#09090b',
+    border: '1px solid #27272a',
+    marginBottom: 14,
+  },
+  authTab: {
+    padding: '8px 10px',
+    borderRadius: 8,
+    border: 'none',
+    fontSize: 13,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
   form: { display: 'flex', flexDirection: 'column', gap: 12 },
   input: {
     padding: '12px 14px',
@@ -757,6 +963,7 @@ const styles = {
     fontSize: 16,
   },
   error: { color: '#f87171', fontSize: 13 },
+  info: { color: '#4ade80', fontSize: 13 },
   primaryBtn: {
     padding: '14px 16px',
     borderRadius: 12,
