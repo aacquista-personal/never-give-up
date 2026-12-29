@@ -17,7 +17,7 @@
       "target_reps": "10",
       "rest_seconds": 90,
       "video_url": "https://www.youtube.com/watch?v=EOKbusjoNtM",
-      "image_url": "",
+      "image_url": "/images/exercises/petto/panca-declinata.jpeg",
       "notes": "Focus petto basso, stop prima di sentire trazione anteriore sulla spalla destra."
     },
     {
@@ -26,7 +26,7 @@
       "target_reps": "12",
       "rest_seconds": 90,
       "video_url": "https://www.youtube.com/watch?v=I-Ue34qLxc4",
-      "image_url": "",
+      "image_url": "/images/exercises/petto/croci-cavi-bassi.jpeg",
       "notes": "Gomiti leggermente flessi e bloccati, riduci l'escursione posteriore se tira la spalla destra."
     },
     {
@@ -35,7 +35,7 @@
       "target_reps": "10 (buffer 1-2 RIR)",
       "rest_seconds": 90,
       "video_url": "https://www.youtube.com/watch?v=CrbTqNOlFgE",
-      "image_url": "",
+      "image_url": "/images/exercises/bicipiti/curl-cavo-basso.jpeg",
       "notes": "Presa non strizzata eccessivamente, stop appena prima dell'estensione completa se tira l'avambraccio interno."
     },
     {
