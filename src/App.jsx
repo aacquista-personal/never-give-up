@@ -845,4 +845,282 @@ export default function App() {
                               <option value="1">1</option>
                               <option value="2">2</option>
                               <option value="3">3</option>
-                              <option value="4">4</option
+                              <option value="4">4</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => toggleDone(exIdx, sIdx)}
+                              aria-label={`Completa serie ${sIdx + 1}`}
+                              style={{
+                                height: 38,
+                                borderRadius: 10,
+                                border: `1px solid ${row.done ? '#10b981' : '#263650'}`,
+                                background: row.done ? '#10b981' : '#111c30',
+                                color: row.done ? '#032018' : '#64748b',
+                                fontWeight: 800,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              ✓
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Controlli +/- Serie */}
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+                        <button
+                          type="button"
+                          onClick={() => removeSet(exIdx)}
+                          disabled={rows.length <= 1}
+                          style={{
+                            background: '#0f1b2e',
+                            border: '1px solid #24344d',
+                            color: rows.length <= 1 ? '#475569' : '#cbd5e1',
+                            borderRadius: 9,
+                            padding: '6px 10px',
+                            fontSize: 12,
+                            fontWeight: 700,
+                            cursor: rows.length <= 1 ? 'not-allowed' : 'pointer',
+                          }}
+                        >
+                          - Serie
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => addSet(exIdx)}
+                          style={{
+                            background: '#0f1b2e',
+                            border: '1px solid #10b981',
+                            color: '#34d399',
+                            borderRadius: 9,
+                            padding: '6px 10px',
+                            fontSize: 12,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          + Serie
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        ) : (
+          <div style={{ marginTop: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {user && (
+              <div style={{ background: '#0b1322', border: '1px solid #1a263b', borderRadius: 14, padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 13, color: '#cbd5e1' }}>Account: <strong>{user.email}</strong></span>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  style={{ background: '#17253b', color: '#f8fafc', border: '1px solid #2c4161', borderRadius: 9, padding: '7px 12px', cursor: 'pointer' }}
+                >
+                  Esci
+                </button>
+              </div>
+            )}
+
+            {historyItems.length === 0 ? (
+              <div style={{ background: '#0b1322', border: '1px solid #1a263b', borderRadius: 14, padding: 18, color: '#94a3b8', fontSize: 14 }}>
+                Nessuna sessione in coda locale. Le sessioni sincronizzate su Supabase sono archiviate sul cloud.
+              </div>
+            ) : (
+              historyItems.map((item) => (
+                <div key={item.id} style={{ background: '#0b1322', border: '1px solid #1a263b', borderRadius: 14, padding: 14 }}>
+                  <div style={{ fontWeight: 700 }}>{item.payload?.workoutName || 'Sessione'}</div>
+                  <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
+                    In attesa di sincronizzazione · {item.payload?.savedAt ? new Date(item.payload.savedAt).toLocaleString('it-IT') : ''}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Lightbox immagine */}
+      {zoomImage && (
+        <div
+          onClick={() => setZoomImage(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 14, 0.88)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            zIndex: 60,
+          }}
+        >
+          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 760, width: '100%' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <strong style={{ fontSize: 14 }}>{zoomImage.title}</strong>
+              <button
+                type="button"
+                onClick={() => setZoomImage(null)}
+                style={{ background: '#17253b', color: '#fff', border: 0, borderRadius: 9, padding: '6px 12px', cursor: 'pointer' }}
+              >
+                Chiudi
+              </button>
+            </div>
+            <img
+              src={zoomImage.src}
+              alt={zoomImage.title}
+              style={{ width: '100%', maxHeight: '78vh', objectFit: 'contain', borderRadius: 14, background: '#060b14' }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Timer floating sopra la tab bar */}
+      {timerVisible && (
+        <div
+          style={{
+            position: 'fixed',
+            left: 12,
+            right: 12,
+            bottom: 78,
+            maxWidth: 656,
+            margin: '0 auto',
+            background: '#0c1627',
+            border: '1px solid #1e3352',
+            borderRadius: 18,
+            padding: '12px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            boxShadow: '0 14px 36px rgba(0,0,0,0.65)',
+            zIndex: 40,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 22, fontWeight: 800, color: '#38bdf8', fontVariantNumeric: 'tabular-nums' }}>
+              {formatClock(secondsLeft || timerPreset)}
+            </span>
+            {[60, 90, 120].map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => {
+                  setTimerPreset(sec);
+                  setSecondsLeft(sec);
+                  setTimerRunning(false);
+                }}
+                style={{
+                  background: timerPreset === sec ? '#1d3557' : '#111d30',
+                  border: '1px solid #263b5c',
+                  color: '#e2e8f0',
+                  borderRadius: 9,
+                  padding: '6px 9px',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                {sec}&quot;
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              onClick={() => {
+                if (secondsLeft <= 0) setSecondsLeft(timerPreset);
+                setTimerRunning((r) => !r);
+              }}
+              style={{
+                background: '#0ea5e9',
+                color: '#041726',
+                border: 0,
+                borderRadius: 11,
+                padding: '9px 16px',
+                fontWeight: 800,
+                fontSize: 14,
+                cursor: 'pointer',
+              }}
+            >
+              {timerRunning ? 'Pausa' : 'Avvia'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTimerRunning(false);
+                setSecondsLeft(0);
+                setTimerVisible(false);
+              }}
+              aria-label="Chiudi timer"
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 10,
+                background: '#132036',
+                border: '1px solid #24344d',
+                color: '#cbd5e1',
+                cursor: 'pointer',
+                fontWeight: 700,
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Tab Bar (Allenamento / Storico) */}
+      <nav
+        style={{
+          position: 'fixed',
+          left: 0,
+          right: 0,
+          bottom: 0,
+          background: '#060c17',
+          borderTop: '1px solid #162236',
+          padding: '8px 12px 12px',
+          zIndex: 30,
+        }}
+      >
+        <div style={{ maxWidth: 656, margin: '0 auto', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          <button
+            type="button"
+            onClick={() => setActiveTab('workout')}
+            style={{
+              padding: '11px 12px',
+              borderRadius: 12,
+              border: `1px solid ${activeTab === 'workout' ? '#0284c7' : 'transparent'}`,
+              background: activeTab === 'workout' ? '#0b2239' : 'transparent',
+              color: activeTab === 'workout' ? '#38bdf8' : '#94a3b8',
+              fontWeight: 700,
+              fontSize: 14,
+              cursor: 'pointer',
+            }}
+          >
+            📋 Allenamento
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('history')}
+            style={{
+              padding: '11px 12px',
+              borderRadius: 12,
+              border: `1px solid ${activeTab === 'history' ? '#0284c7' : 'transparent'}`,
+              background: activeTab === 'history' ? '#0b2239' : 'transparent',
+              color: activeTab === 'history' ? '#38bdf8' : '#94a3b8',
+              fontWeight: 700,
+              fontSize: 14,
+              cursor: 'pointer',
+            }}
+          >
+            📈 Storico
+          </button>
+        </div>
+      </nav>
+    </div>
+  );
+}
