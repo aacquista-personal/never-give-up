@@ -1,0 +1,60 @@
+{
+  "name": "Giorno A: Petto & Bicipiti + Core",
+  "description": "Focus ipertrofia controllata con attenzione a spalla destra e zona lombare.",
+  "exercises": [
+    {
+      "name": "Spinte su panca piana (macchina a bracci verticali, impugnatura orizzontale)",
+      "target_sets": 4,
+      "target_reps": "10 (doppia progressione 8-10)",
+      "rest_seconds": 120,
+      "video_url": "https://www.youtube.com/watch?v=Qu7-ceCvq7w",
+      "image_url": "",
+      "notes": "Regola i bracci appena sopra il petto; scapole addotte, gomiti ~45°, zero spinte lombari."
+    },
+    {
+      "name": "Spinte su panca declinata (macchina a bracci verticali, impugnatura orizzontale)",
+      "target_sets": 3,
+      "target_reps": "10",
+      "rest_seconds": 90,
+      "video_url": "https://www.youtube.com/watch?v=EOKbusjoNtM",
+      "image_url": "",
+      "notes": "Focus petto basso, stop prima di sentire trazione anteriore sulla spalla destra."
+    },
+    {
+      "name": "Croci ai cavi dal basso (Low Cable Chest Flyes)",
+      "target_sets": 3,
+      "target_reps": "12",
+      "rest_seconds": 90,
+      "video_url": "https://www.youtube.com/watch?v=I-Ue34qLxc4",
+      "image_url": "",
+      "notes": "Gomiti leggermente flessi e bloccati, riduci l'escursione posteriore se tira la spalla destra."
+    },
+    {
+      "name": "Curl al cavo basso con barra (presa supina controllata)",
+      "target_sets": 3,
+      "target_reps": "10 (buffer 1-2 RIR)",
+      "rest_seconds": 90,
+      "video_url": "https://www.youtube.com/watch?v=CrbTqNOlFgE",
+      "image_url": "",
+      "notes": "Presa non strizzata eccessivamente, stop appena prima dell'estensione completa se tira l'avambraccio interno."
+    },
+    {
+      "name": "Curl con manubri / cavo in supinazione controllata (complementare)",
+      "target_sets": 3,
+      "target_reps": "12",
+      "rest_seconds": 90,
+      "video_url": "https://www.youtube.com/watch?v=f3x4mtWEPa8",
+      "image_url": "",
+      "notes": "Evita la presa verticale/neutra; controllo in eccentrica (2-3\")."
+    },
+    {
+      "name": "Plank isometrico",
+      "target_sets": 3,
+      "target_reps": "30-45\"",
+      "rest_seconds": 60,
+      "video_url": "",
+      "image_url": "",
+      "notes": "Colonna neutra e bacino controllato per proteggere le protrusioni lombari."
+    }
+  ]
+}
