@@ -3,15 +3,16 @@ import seed from './data/seed.json';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { enqueueSession, getQueue, loadDraft, removeFromQueue, saveDraft } from './lib/storage';
 
-const EMPTY_SET = { weight: '', reps: '', rir: '', done: false };
+const EMPTY_SET = { weight: '', reps: '', rir: '2', done: false };
+
 const FALLBACK_SVG =
   'data:image/svg+xml;utf8,' +
   encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="240" viewBox="0 0 640 240">
-      <rect width="640" height="240" fill="#09090b"/>
-      <rect x="16" y="16" width="608" height="208" rx="12" fill="#18181b" stroke="#27272a"/>
-      <text x="320" y="128" fill="#a1a1aa" font-family="system-ui,sans-serif" font-size="18" text-anchor="middle">
-        Immagine esercizio non ancora caricata
+    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="220" viewBox="0 0 640 220">
+      <rect width="640" height="220" fill="#060b14"/>
+      <rect x="12" y="12" width="616" height="196" rx="12" fill="#0e182b" stroke="#1e293b"/>
+      <text x="320" y="116" fill="#64748b" font-family="system-ui,sans-serif" font-size="16" text-anchor="middle">
+        Immagine esercizio non caricata
       </text>
     </svg>`
   );
@@ -28,6 +29,28 @@ function getExerciseImage(ex) {
   return yt || FALLBACK_SVG;
 }
 
+function formatClock(totalSec) {
+  const s = Math.max(0, Number(totalSec) || 0);
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+function formatItalianDate() {
+  try {
+    return new Intl.DateTimeFormat('it-IT', {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    })
+      .format(new Date())
+      .replace('.', '');
+  } catch {
+    return '';
+  }
+}
+
 function playBeep() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -37,7 +60,7 @@ function playBeep() {
     const gain = ctx.createGain();
     osc.type = 'sine';
     osc.frequency.value = 880;
-    gain.gain.value = 0.15;
+    gain.gain.value = 0.16;
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
@@ -46,32 +69,66 @@ function playBeep() {
       ctx.close();
     }, 350);
   } catch {
-    // Ignora blocchi audio del browser
+    // Ignora blocchi audio
   }
 }
 
-function normalizeRows(rawRows, targetSets) {
+function normalizeRows(rawRows, targetSets, defaultReps = '10') {
   if (Array.isArray(rawRows) && rawRows.length > 0) {
-    return rawRows.map((r) => ({ ...EMPTY_SET, ...(r || {}) }));
+    return rawRows.map((r) => ({
+      weight: r?.weight ?? '',
+      reps: r?.reps ?? defaultReps,
+      rir: r?.rir !== undefined && r?.rir !== '' ? String(r.rir) : '2',
+      done: Boolean(r?.done),
+    }));
   }
   const count = Math.max(1, Number(targetSets) || 1);
-  return Array.from({ length: count }, () => ({ ...EMPTY_SET }));
+  return Array.from({ length: count }, () => ({
+    weight: '',
+    reps: defaultReps,
+    rir: '2',
+    done: false,
+  }));
+}
+
+function getTagsFromNotes(notes = '') {
+  const lower = notes.toLowerCase();
+  const tags = [];
+  if (lower.includes('spalla')) tags.push({ label: 'Spalla destra', bg: '#3b2b0a', border: '#78530c', color: '#facc15' });
+  if (lower.includes('lombar')) tags.push({ label: 'Lombari', bg: '#3a0d1d', border: '#7f1d3a', color: '#fda4af' });
+  return tags;
 }
 
 export default function App() {
+  const exercises = seed.exercises || [];
+  const todayLabel = useMemo(() => formatItalianDate(), []);
+
   const [draft, setDraft] = useState(() => loadDraft());
+  const [activeTab, setActiveTab] = useState('workout'); // 'workout' | 'history'
+  const [collapsed, setCollapsed] = useState({});
+  const [showImages, setShowImages] = useState({});
+  const [zoomImage, setZoomImage] = useState(null);
+
+  // Timer recupero (stile screenshot: barra floating in basso)
+  const [timerPreset, setTimerPreset] = useState(90);
   const [secondsLeft, setSecondsLeft] = useState(0);
+  const [timerRunning, setTimerRunning] = useState(false);
+  const [timerVisible, setTimerVisible] = useState(false);
+  const intervalRef = useRef(null);
+
+  // Stato rete / coda / storico locale
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
   const [queueCount, setQueueCount] = useState(() => getQueue().length);
+  const [historyItems, setHistoryItems] = useState(() => getQueue());
   const [statusMsg, setStatusMsg] = useState('');
+
+  // Auth Supabase
+  const [authChecked, setAuthChecked] = useState(!isSupabaseConfigured);
   const [user, setUser] = useState(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
   const [authMsg, setAuthMsg] = useState('');
-  const [zoomImage, setZoomImage] = useState(null);
-  const intervalRef = useRef(null);
-
-  const exercises = seed.exercises || [];
 
   useEffect(() => {
     saveDraft(draft);
@@ -89,16 +146,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) return;
-    supabase.auth.getUser().then(({ data }) => setUser(data?.user ?? null));
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthChecked(true);
+      return;
+    }
+    supabase.auth.getSession().then(({ data }) => {
+      setUser(data?.session?.user ?? null);
+      setAuthChecked(true);
+    });
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
       setUser(session?.user ?? null);
+      setAuthChecked(true);
     });
     return () => sub?.subscription?.unsubscribe();
   }, []);
 
   useEffect(() => {
-    if (secondsLeft <= 0) {
+    if (!timerRunning) {
       clearInterval(intervalRef.current);
       return;
     }
@@ -106,6 +170,7 @@ export default function App() {
       setSecondsLeft((prev) => {
         if (prev <= 1) {
           clearInterval(intervalRef.current);
+          setTimerRunning(false);
           playBeep();
           if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
           return 0;
@@ -114,69 +179,93 @@ export default function App() {
       });
     }, 1000);
     return () => clearInterval(intervalRef.current);
-  }, [secondsLeft]);
+  }, [timerRunning]);
 
-  const totalSetsCompleted = useMemo(() => {
-    return exercises.reduce((acc, ex, exIdx) => {
-      const rows = normalizeRows(draft[exIdx], ex.target_sets);
-      return acc + rows.filter((s) => s.done).length;
-    }, 0);
+  const { totalSetsPlanned, totalSetsCompleted, progressPct } = useMemo(() => {
+    let planned = 0;
+    let done = 0;
+    exercises.forEach((ex, exIdx) => {
+      const rows = normalizeRows(draft[exIdx], ex.target_sets, parseInt(ex.target_reps, 10) || '10');
+      planned += rows.length;
+      done += rows.filter((s) => s.done).length;
+    });
+    const pct = planned > 0 ? Math.round((done / planned) * 100) : 0;
+    return { totalSetsPlanned: planned, totalSetsCompleted: done, progressPct: pct };
   }, [draft, exercises]);
+
+  function startRestTimer(sec) {
+    const val = Math.max(10, Number(sec) || 90);
+    setTimerPreset(val);
+    setSecondsLeft(val);
+    setTimerVisible(true);
+    setTimerRunning(true);
+  }
 
   function updateSet(exIdx, setIdx, field, value) {
     setDraft((prev) => {
       const ex = exercises[exIdx];
-      const currentRows = [...normalizeRows(prev[exIdx], ex.target_sets)];
-      currentRows[setIdx] = { ...(currentRows[setIdx] || EMPTY_SET), [field]: value };
-      return { ...prev, [exIdx]: currentRows };
+      const defReps = parseInt(ex.target_reps, 10) || '10';
+      const rows = [...normalizeRows(prev[exIdx], ex.target_sets, defReps)];
+      rows[setIdx] = { ...(rows[setIdx] || EMPTY_SET), [field]: value };
+      return { ...prev, [exIdx]: rows };
     });
   }
 
   function addSet(exIdx) {
     setDraft((prev) => {
       const ex = exercises[exIdx];
-      const currentRows = [...normalizeRows(prev[exIdx], ex.target_sets)];
-      const lastRow = currentRows[currentRows.length - 1];
-      const nextRow = lastRow
-        ? { weight: lastRow.weight || '', reps: lastRow.reps || '', rir: lastRow.rir || '', done: false }
-        : { ...EMPTY_SET };
-      return { ...prev, [exIdx]: [...currentRows, nextRow] };
+      const defReps = parseInt(ex.target_reps, 10) || '10';
+      const rows = [...normalizeRows(prev[exIdx], ex.target_sets, defReps)];
+      const last = rows[rows.length - 1];
+      rows.push({
+        weight: last?.weight ?? '',
+        reps: last?.reps ?? defReps,
+        rir: last?.rir ?? '2',
+        done: false,
+      });
+      return { ...prev, [exIdx]: rows };
     });
   }
 
   function removeSet(exIdx) {
     setDraft((prev) => {
       const ex = exercises[exIdx];
-      const currentRows = [...normalizeRows(prev[exIdx], ex.target_sets)];
-      if (currentRows.length <= 1) return prev;
-      currentRows.pop();
-      return { ...prev, [exIdx]: currentRows };
+      const defReps = parseInt(ex.target_reps, 10) || '10';
+      const rows = [...normalizeRows(prev[exIdx], ex.target_sets, defReps)];
+      if (rows.length <= 1) return prev;
+      rows.pop();
+      return { ...prev, [exIdx]: rows };
     });
   }
 
   function toggleDone(exIdx, setIdx) {
     const ex = exercises[exIdx];
-    const currentRows = normalizeRows(draft[exIdx], ex.target_sets);
-    const nextDone = !currentRows[setIdx]?.done;
+    const defReps = parseInt(ex.target_reps, 10) || '10';
+    const rows = normalizeRows(draft[exIdx], ex.target_sets, defReps);
+    const nextDone = !rows[setIdx]?.done;
     updateSet(exIdx, setIdx, 'done', nextDone);
-    if (nextDone && ex.rest_seconds) {
-      setSecondsLeft(ex.rest_seconds);
+    if (nextDone) {
+      startRestTimer(ex.rest_seconds || 90);
     }
   }
 
   async function handleSignIn(e) {
     e.preventDefault();
     if (!supabase) return;
+    setAuthLoading(true);
     setAuthMsg('');
     const { error } = await supabase.auth.signInWithPassword({ email, password });
+    setAuthLoading(false);
     if (error) setAuthMsg(error.message);
   }
 
   async function handleSignUp() {
     if (!supabase) return;
+    setAuthLoading(true);
     setAuthMsg('');
     const { error } = await supabase.auth.signUp({ email, password });
-    setAuthMsg(error ? error.message : 'Registrazione inviata: controlla la mail se richiesta conferma.');
+    setAuthLoading(false);
+    setAuthMsg(error ? error.message : 'Registrazione inviata: controlla la tua email per confermare.');
   }
 
   async function handleSignOut() {
@@ -185,15 +274,16 @@ export default function App() {
   }
 
   async function syncQueue() {
-    if (!isSupabaseConfigured || !supabase || !navigator.onLine) return;
-    const queue = getQueue();
-    if (!queue.length) return;
+    const currentQueue = getQueue();
+    setQueueCount(currentQueue.length);
+    setHistoryItems(currentQueue);
+    if (!isSupabaseConfigured || !supabase || !navigator.onLine || !currentQueue.length) return;
 
     const { data: authData } = await supabase.auth.getUser();
     const activeUser = authData?.user;
     if (!activeUser) return;
 
-    for (const item of queue) {
+    for (const item of currentQueue) {
       const { data: logRow, error: logErr } = await supabase
         .from('workout_logs')
         .insert({ user_id: activeUser.id, notes: item.payload.workoutName })
@@ -222,344 +312,537 @@ export default function App() {
         if (!setErr) removeFromQueue(item.id);
       }
     }
-    setQueueCount(getQueue().length);
+
+    const updated = getQueue();
+    setQueueCount(updated.length);
+    setHistoryItems(updated);
   }
 
   useEffect(() => {
     if (isOnline && user) syncQueue();
   }, [isOnline, user]);
 
-  function finishSession() {
+  function saveSession() {
     const normalizedDraft = {};
     exercises.forEach((ex, idx) => {
-      normalizedDraft[idx] = normalizeRows(draft[idx], ex.target_sets);
+      const defReps = parseInt(ex.target_reps, 10) || '10';
+      normalizedDraft[idx] = normalizeRows(draft[idx], ex.target_sets, defReps);
     });
     enqueueSession({
       workoutName: seed.name,
+      savedAt: new Date().toISOString(),
       exercises,
       draft: normalizedDraft,
     });
-    setQueueCount(getQueue().length);
-    setStatusMsg('Sessione salvata in coda locale. Se sei connesso e autenticato parte il sync su Supabase.');
+    const updated = getQueue();
+    setQueueCount(updated.length);
+    setHistoryItems(updated);
+    setStatusMsg('Sessione salvata. Sincronizzazione con Supabase in corso...');
     syncQueue();
   }
 
-  return (
-    <div style={{ maxWidth: 720, margin: '0 auto', padding: '16px 14px 110px' }}>
-      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 20 }}>Never give up - Gym Tracker</h1>
-          <div style={{ fontSize: 12, color: '#a1a1aa', marginTop: 4 }}>
-            {seed.name} · {isOnline ? 'Online' : 'Offline'} · Serie: {totalSetsCompleted} · Coda: {queueCount}
-          </div>
-        </div>
-        <button
-          onClick={finishSession}
-          style={{
-            background: '#22c55e',
-            color: '#052e16',
-            border: 0,
-            borderRadius: 10,
-            padding: '10px 14px',
-            fontWeight: 700,
-            cursor: 'pointer',
-            flexShrink: 0,
-          }}
-        >
-          Salva sessione
-        </button>
-      </header>
+  function resetDraft() {
+    setDraft({});
+    saveDraft({});
+    setStatusMsg('Bozza azzerata per una nuova sessione.');
+  }
 
-      {isSupabaseConfigured && (
-        <section style={{ background: '#18181b', border: '1px solid #27272a', borderRadius: 12, padding: 12, marginBottom: 16 }}>
-          {user ? (
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 13 }}>Loggato come <strong>{user.email}</strong></span>
-              <button onClick={handleSignOut} style={{ background: '#27272a', color: '#fff', border: 0, borderRadius: 8, padding: '6px 10px', cursor: 'pointer' }}>
-                Esci
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={handleSignIn} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <input
-                type="email"
-                required
-                placeholder="Email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                style={{ flex: '1 1 180px', minWidth: 0, background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 10px', color: '#fff' }}
-              />
-              <input
-                type="password"
-                required
-                placeholder="Password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                style={{ flex: '1 1 140px', minWidth: 0, background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 10px', color: '#fff' }}
-              />
-              <button type="submit" style={{ background: '#3b82f6', color: '#fff', border: 0, borderRadius: 8, padding: '8px 12px', fontWeight: 600, cursor: 'pointer' }}>
-                Accedi
-              </button>
-              <button type="button" onClick={handleSignUp} style={{ background: '#27272a', color: '#fff', border: 0, borderRadius: 8, padding: '8px 12px', cursor: 'pointer' }}>
-                Registrati
-              </button>
-              {authMsg && <div style={{ width: '100%', fontSize: 12, color: '#fbbf24' }}>{authMsg}</div>}
-            </form>
-          )}
-        </section>
-      )}
-
-      {!isSupabaseConfigured && (
-        <div style={{ background: '#27272a', border: '1px solid #3f3f46', borderRadius: 10, padding: 12, fontSize: 13, marginBottom: 16 }}>
-          Supabase non ancora configurato: imposta <code>VITE_SUPABASE_URL</code> e <code>VITE_SUPABASE_ANON_KEY</code> su Vercel per abilitare il cloud.
-        </div>
-      )}
-
-      {statusMsg && (
-        <div style={{ background: '#14532d', color: '#dcfce7', borderRadius: 10, padding: 10, fontSize: 13, marginBottom: 16 }}>
-          {statusMsg}
-        </div>
-      )}
-
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        {exercises.map((ex, exIdx) => {
-          const rows = normalizeRows(draft[exIdx], ex.target_sets);
-          const imgSrc = getExerciseImage(ex);
-
-          return (
-            <section
-              key={ex.name}
-              style={{ background: '#18181b', border: '1px solid #27272a', borderRadius: 14, padding: 14 }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 15 }}>{exIdx + 1}. {ex.name}</div>
-                  <div style={{ fontSize: 12, color: '#a1a1aa', marginTop: 4 }}>
-                    Target: {ex.target_sets} × {ex.target_reps} · Serie attive: {rows.length} · Rec: {ex.rest_seconds}&quot;
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    onClick={() => removeSet(exIdx)}
-                    disabled={rows.length <= 1}
-                    style={{
-                      background: rows.length <= 1 ? '#18181b' : '#27272a',
-                      color: rows.length <= 1 ? '#52525b' : '#f4f4f5',
-                      border: '1px solid #3f3f46',
-                      borderRadius: 8,
-                      padding: '6px 10px',
-                      fontWeight: 700,
-                      cursor: rows.length <= 1 ? 'not-allowed' : 'pointer',
-                    }}
-                  >
-                    - Serie
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => addSet(exIdx)}
-                    style={{
-                      background: '#27272a',
-                      color: '#86efac',
-                      border: '1px solid #3f3f46',
-                      borderRadius: 8,
-                      padding: '6px 10px',
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    + Serie
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setZoomImage({ src: imgSrc, title: ex.name })}
-                style={{
-                  display: 'block',
-                  width: '100%',
-                  padding: 0,
-                  marginTop: 10,
-                  border: '1px solid #27272a',
-                  borderRadius: 10,
-                  overflow: 'hidden',
-                  background: '#09090b',
-                  cursor: 'zoom-in',
-                }}
-              >
-                <img
-                  src={imgSrc}
-                  alt={ex.name}
-                  loading="lazy"
-                  onError={(e) => {
-                    if (e.currentTarget.src !== FALLBACK_SVG) {
-                      e.currentTarget.src = FALLBACK_SVG;
-                    }
-                  }}
-                  style={{
-                    display: 'block',
-                    width: '100%',
-                    maxHeight: 220,
-                    objectFit: 'cover',
-                  }}
-                />
-              </button>
-
-              {ex.notes && (
-                <div style={{ fontSize: 12, color: '#d4d4d8', background: '#09090b', padding: 8, borderRadius: 8, marginTop: 8 }}>
-                  {ex.notes}
-                </div>
-              )}
-              {ex.video_url && (
-                <div style={{ marginTop: 8 }}>
-                  <a href={ex.video_url} target="_blank" rel="noreferrer" style={{ color: '#60a5fa', fontSize: 12 }}>
-                    Video tutorial →
-                  </a>
-                </div>
-              )}
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: '36px minmax(0, 1fr) minmax(0, 1fr) 68px 44px',
-                  gap: 6,
-                  marginTop: 12,
-                  fontSize: 11,
-                  color: '#a1a1aa',
-                  padding: '0 2px',
-                }}
-              >
-                <span>Serie</span>
-                <span>Kg</span>
-                <span>Rip</span>
-                <span>RIR</span>
-                <span style={{ textAlign: 'center' }}>OK</span>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
-                {rows.map((row, sIdx) => (
-                  <div
-                    key={sIdx}
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: '36px minmax(0, 1fr) minmax(0, 1fr) 68px 44px',
-                      gap: 6,
-                      alignItems: 'center',
-                    }}
-                  >
-                    <span style={{ fontSize: 12, color: '#a1a1aa' }}>S{sIdx + 1}</span>
-                    <input
-                      type="number"
-                      step="0.5"
-                      placeholder="Kg"
-                      value={row.weight}
-                      onChange={(e) => updateSet(exIdx, sIdx, 'weight', e.target.value)}
-                      style={{ minWidth: 0, width: '100%', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff' }}
-                    />
-                    <input
-                      type="number"
-                      placeholder="Rip"
-                      value={row.reps}
-                      onChange={(e) => updateSet(exIdx, sIdx, 'reps', e.target.value)}
-                      style={{ minWidth: 0, width: '100%', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff' }}
-                    />
-                    <input
-                      type="number"
-                      placeholder="RIR"
-                      value={row.rir}
-                      onChange={(e) => updateSet(exIdx, sIdx, 'rir', e.target.value)}
-                      style={{ minWidth: 0, width: '100%', background: '#09090b', border: '1px solid #3f3f46', borderRadius: 8, padding: '8px 6px', color: '#fff' }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => toggleDone(exIdx, sIdx)}
-                      aria-label={`Completa serie ${sIdx + 1}`}
-                      style={{
-                        background: row.done ? '#22c55e' : '#27272a',
-                        color: row.done ? '#052e16' : '#e4e4e7',
-                        border: 0,
-                        borderRadius: 8,
-                        height: 36,
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      ✓
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
-          );
-        })}
+  // GATE DI ACCESSO: prima del login non si vede nulla della scheda
+  if (!authChecked) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#060b14', color: '#94a3b8' }}>
+        Caricamento...
       </div>
+    );
+  }
 
-      {zoomImage && (
+  if (isSupabaseConfigured && !user) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, background: '#060b14' }}>
         <div
-          onClick={() => setZoomImage(null)}
           style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(0,0,0,0.85)',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            zIndex: 50,
+            width: '100%',
+            maxWidth: 380,
+            background: '#0b1322',
+            border: '1px solid #1e293b',
+            borderRadius: 18,
+            padding: 24,
+            boxShadow: '0 20px 50px rgba(0,0,0,0.55)',
           }}
         >
-          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 760, width: '100%' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 12 }}>
-              <strong style={{ fontSize: 14 }}>{zoomImage.title}</strong>
-              <button
-                type="button"
-                onClick={() => setZoomImage(null)}
-                style={{ background: '#27272a', color: '#fff', border: 0, borderRadius: 8, padding: '6px 12px', cursor: 'pointer' }}
-              >
-                Chiudi
-              </button>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#10b981', letterSpacing: 0.6, textTransform: 'uppercase' }}>
+            Never give up
+          </div>
+          <h1 style={{ margin: '6px 0 6px', fontSize: 22, color: '#f8fafc' }}>Accedi al Gym Tracker</h1>
+          <p style={{ margin: '0 0 18px', fontSize: 13, color: '#94a3b8' }}>
+            Inserisci le tue credenziali per aprire la scheda di allenamento.
+          </p>
+
+          <form onSubmit={handleSignIn} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <input
+              type="email"
+              required
+              placeholder="Email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              style={{
+                background: '#060b14',
+                border: '1px solid #243247',
+                borderRadius: 12,
+                padding: '12px 14px',
+                color: '#f8fafc',
+              }}
+            />
+            <input
+              type="password"
+              required
+              placeholder="Password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              style={{
+                background: '#060b14',
+                border: '1px solid #243247',
+                borderRadius: 12,
+                padding: '12px 14px',
+                color: '#f8fafc',
+              }}
+            />
+            <button
+              type="submit"
+              disabled={authLoading}
+              style={{
+                marginTop: 4,
+                background: '#10b981',
+                color: '#032018',
+                border: 0,
+                borderRadius: 12,
+                padding: '12px 16px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              {authLoading ? 'Accesso...' : 'Accedi'}
+            </button>
+            <button
+              type="button"
+              disabled={authLoading}
+              onClick={handleSignUp}
+              style={{
+                background: '#132036',
+                color: '#cbd5e1',
+                border: '1px solid #243247',
+                borderRadius: 12,
+                padding: '10px 14px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              Registrati
+            </button>
+          </form>
+
+          {authMsg && (
+            <div style={{ marginTop: 12, fontSize: 12, color: '#fbbf24', lineHeight: 1.4 }}>
+              {authMsg}
             </div>
-            <img
-              src={zoomImage.src}
-              alt={zoomImage.title}
-              style={{ width: '100%', maxHeight: '78vh', objectFit: 'contain', borderRadius: 12, background: '#09090b' }}
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ minHeight: '100vh', background: '#060b14', color: '#f1f5f9', paddingBottom: 148 }}>
+      <div style={{ maxWidth: 680, margin: '0 auto', padding: '18px 14px 0' }}>
+        {/* Header */}
+        <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 22, fontWeight: 800, letterSpacing: -0.3, color: '#f8fafc' }}>
+              Giorno A — Petto &amp; Bicipiti
+            </h1>
+            <div style={{ fontSize: 13, color: '#64748b', marginTop: 3 }}>
+              {todayLabel} · {isOnline ? 'Online' : 'Offline'}
+              {queueCount > 0 ? ` · Coda: ${queueCount}` : ''}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            <button
+              type="button"
+              onClick={resetDraft}
+              title="Nuova sessione / Azzera bozza"
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 12,
+                background: '#0f1b2e',
+                border: '1px solid #1e2d44',
+                color: '#cbd5e1',
+                cursor: 'pointer',
+                fontSize: 16,
+              }}
+            >
+              ↻
+            </button>
+            <button
+              type="button"
+              onClick={saveSession}
+              style={{
+                height: 40,
+                padding: '0 18px',
+                borderRadius: 12,
+                background: '#10b981',
+                border: 0,
+                color: '#032018',
+                fontWeight: 800,
+                fontSize: 15,
+                cursor: 'pointer',
+              }}
+            >
+              Salva
+            </button>
+          </div>
+        </header>
+
+        {/* Progress Bar */}
+        <div style={{ marginTop: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
+            <span style={{ color: '#94a3b8' }}>Avanzamento sessione</span>
+            <span style={{ color: '#38bdf8', fontWeight: 700 }}>
+              {totalSetsCompleted} / {totalSetsPlanned} serie ({progressPct}%)
+            </span>
+          </div>
+          <div style={{ height: 6, borderRadius: 999, background: '#132036', overflow: 'hidden' }}>
+            <div
+              style={{
+                width: `${progressPct}%`,
+                height: '100%',
+                background: 'linear-gradient(90deg, #0ea5e9, #10b981)',
+                transition: 'width 200ms ease',
+              }}
             />
           </div>
         </div>
-      )}
 
-      {secondsLeft > 0 && (
+        {/* Banner info recupero */}
         <div
           style={{
-            position: 'fixed',
-            left: 12,
-            right: 12,
-            bottom: 12,
-            maxWidth: 696,
-            margin: '0 auto',
-            background: '#18181b',
-            border: '1px solid #22c55e',
+            marginTop: 14,
+            background: '#0b1322',
+            border: '1px solid #1a263b',
             borderRadius: 14,
-            padding: '12px 16px',
+            padding: '12px 14px',
             display: 'flex',
-            justifyContent: 'space-between',
             alignItems: 'center',
-            boxShadow: '0 10px 30px rgba(0,0,0,0.6)',
+            gap: 10,
+            fontSize: 13,
+            color: '#cbd5e1',
           }}
         >
-          <div style={{ fontWeight: 700 }}>Recupero: {secondsLeft}s</div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button onClick={() => setSecondsLeft((s) => s + 15)} style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #3f3f46', background: '#27272a', color: '#fff' }}>
-              +15s
-            </button>
-            <button onClick={() => setSecondsLeft(0)} style={{ padding: '6px 10px', borderRadius: 8, border: 0, background: '#ef4444', color: '#fff', fontWeight: 700 }}>
-              Stop
-            </button>
-          </div>
+          <span style={{ width: 8, height: 8, borderRadius: 999, background: '#f59e0b', flexShrink: 0 }} />
+          <span>Spunta una serie per avviare in automatico il recupero.</span>
         </div>
-      )}
-    </div>
-  );
-}
+
+        {statusMsg && (
+          <div
+            style={{
+              marginTop: 10,
+              background: '#062e24',
+              border: '1px solid #10b981',
+              color: '#a7f3d0',
+              borderRadius: 12,
+              padding: '10px 12px',
+              fontSize: 13,
+            }}
+          >
+            {statusMsg}
+          </div>
+        )}
+
+        {activeTab === 'workout' ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 16 }}>
+            {exercises.map((ex, exIdx) => {
+              const defReps = parseInt(ex.target_reps, 10) || '10';
+              const rows = normalizeRows(draft[exIdx], ex.target_sets, defReps);
+              const doneCount = rows.filter((r) => r.done).length;
+              const isCollapsed = Boolean(collapsed[exIdx]);
+              const isImageOpen = Boolean(showImages[exIdx]);
+              const tags = getTagsFromNotes(ex.notes);
+              const imgSrc = getExerciseImage(ex);
+
+              return (
+                <section
+                  key={ex.name}
+                  style={{
+                    background: '#0b1322',
+                    border: '1px solid #1a263b',
+                    borderRadius: 18,
+                    padding: 16,
+                  }}
+                >
+                  {/* Riga superiore */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span
+                        style={{
+                          background: '#132238',
+                          color: '#94a3b8',
+                          fontSize: 12,
+                          fontWeight: 700,
+                          padding: '3px 8px',
+                          borderRadius: 7,
+                        }}
+                      >
+                        #{exIdx + 1}
+                      </span>
+                      <span style={{ color: '#38bdf8', fontWeight: 700, fontSize: 14 }}>
+                        {rows.length} × {ex.target_reps}
+                      </span>
+                      <span style={{ color: '#64748b', fontSize: 13 }}>• rec. {ex.rest_seconds}&quot;</span>
+                    </div>
+                    <span style={{ color: '#94a3b8', fontSize: 13, fontWeight: 600 }}>
+                      {doneCount}/{rows.length}
+                    </span>
+                  </div>
+
+                  {/* Titolo + toggle */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginTop: 8 }}>
+                    <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: '#f8fafc', lineHeight: 1.3 }}>
+                      {ex.name}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setCollapsed((p) => ({ ...p, [exIdx]: !p[exIdx] }))}
+                      style={{
+                        background: 'transparent',
+                        border: 0,
+                        color: '#94a3b8',
+                        cursor: 'pointer',
+                        fontSize: 16,
+                        padding: '2px 6px',
+                      }}
+                    >
+                      {isCollapsed ? '⌄' : '⌃'}
+                    </button>
+                  </div>
+
+                  {/* Tag attenzione */}
+                  {tags.length > 0 && (
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                      {tags.map((t) => (
+                        <span
+                          key={t.label}
+                          style={{
+                            background: t.bg,
+                            border: `1px solid ${t.border}`,
+                            color: t.color,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            padding: '4px 10px',
+                            borderRadius: 999,
+                          }}
+                        >
+                          {t.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {!isCollapsed && (
+                    <>
+                      {/* Note tecniche */}
+                      {ex.notes && (
+                        <div
+                          style={{
+                            marginTop: 12,
+                            background: '#060c17',
+                            border: '1px solid #162236',
+                            borderRadius: 12,
+                            padding: '11px 13px',
+                            fontSize: 13,
+                            color: '#cbd5e1',
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          <strong style={{ color: '#f8fafc' }}>Note tecniche:</strong> {ex.notes}
+                        </div>
+                      )}
+
+                      {/* Azioni Video guida / Recupero / Schema */}
+                      <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+                        {ex.video_url && (
+                          <a
+                            href={ex.video_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{
+                              flex: '1 1 200px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 8,
+                              background: '#2a111a',
+                              border: '1px solid #5c1d30',
+                              color: '#fda4af',
+                              borderRadius: 12,
+                              padding: '11px 14px',
+                              fontWeight: 700,
+                              fontSize: 14,
+                              textDecoration: 'none',
+                            }}
+                          >
+                            <span>▶</span>
+                            <span>Video guida</span>
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => startRestTimer(ex.rest_seconds || 90)}
+                          style={{
+                            background: '#0d2238',
+                            border: '1px solid #1d4ed8',
+                            color: '#7dd3fc',
+                            borderRadius: 12,
+                            padding: '11px 14px',
+                            fontWeight: 700,
+                            fontSize: 14,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Recupero {ex.rest_seconds}&quot;
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowImages((p) => ({ ...p, [exIdx]: !p[exIdx] }))}
+                          style={{
+                            background: '#0f1b2e',
+                            border: '1px solid #24344d',
+                            color: '#cbd5e1',
+                            borderRadius: 12,
+                            padding: '11px 12px',
+                            fontWeight: 600,
+                            fontSize: 13,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {isImageOpen ? 'Nascondi img' : 'Schema'}
+                        </button>
+                      </div>
+
+                      {isImageOpen && (
+                        <div style={{ marginTop: 10 }}>
+                          <img
+                            src={imgSrc}
+                            alt={ex.name}
+                            onClick={() => setZoomImage({ src: imgSrc, title: ex.name })}
+                            onError={(e) => {
+                              if (e.currentTarget.src !== FALLBACK_SVG) e.currentTarget.src = FALLBACK_SVG;
+                            }}
+                            style={{
+                              width: '100%',
+                              maxHeight: 220,
+                              objectFit: 'cover',
+                              borderRadius: 12,
+                              border: '1px solid #1e2d44',
+                              cursor: 'zoom-in',
+                              display: 'block',
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {/* Intestazione colonne serie */}
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '52px minmax(0, 1fr) minmax(0, 1fr) 86px 52px',
+                          gap: 8,
+                          marginTop: 16,
+                          padding: '0 4px',
+                          fontSize: 11,
+                          fontWeight: 700,
+                          color: '#64748b',
+                          textTransform: 'uppercase',
+                          letterSpacing: 0.4,
+                        }}
+                      >
+                        <span style={{ textAlign: 'center' }}>Serie</span>
+                        <span style={{ textAlign: 'center' }}>Carico kg</span>
+                        <span style={{ textAlign: 'center' }}>Reps</span>
+                        <span style={{ textAlign: 'center' }}>RIR</span>
+                        <span style={{ textAlign: 'center' }}>OK</span>
+                      </div>
+
+                      {/* Righe serie */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                        {rows.map((row, sIdx) => (
+                          <div
+                            key={sIdx}
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: '52px minmax(0, 1fr) minmax(0, 1fr) 86px 52px',
+                              gap: 8,
+                              alignItems: 'center',
+                              background: row.done ? '#06261d' : '#08101d',
+                              border: `1px solid ${row.done ? '#10b981' : '#142033'}`,
+                              borderRadius: 12,
+                              padding: '8px 8px',
+                            }}
+                          >
+                            <span style={{ textAlign: 'center', color: '#94a3b8', fontWeight: 700, fontSize: 13 }}>
+                              #{sIdx + 1}
+                            </span>
+                            <input
+                              type="number"
+                              step="0.5"
+                              placeholder="kg"
+                              value={row.weight}
+                              onChange={(e) => updateSet(exIdx, sIdx, 'weight', e.target.value)}
+                              style={{
+                                minWidth: 0,
+                                width: '100%',
+                                background: '#111c30',
+                                border: '1px solid #22324d',
+                                borderRadius: 10,
+                                padding: '10px 8px',
+                                color: '#f8fafc',
+                                textAlign: 'center',
+                                fontWeight: 600,
+                              }}
+                            />
+                            <input
+                              type="number"
+                              value={row.reps}
+                              onChange={(e) => updateSet(exIdx, sIdx, 'reps', e.target.value)}
+                              style={{
+                                minWidth: 0,
+                                width: '100%',
+                                background: '#111c30',
+                                border: '1px solid #22324d',
+                                borderRadius: 10,
+                                padding: '10px 8px',
+                                color: '#f8fafc',
+                                textAlign: 'center',
+                                fontWeight: 700,
+                              }}
+                            />
+                            <select
+                              value={row.rir}
+                              onChange={(e) => updateSet(exIdx, sIdx, 'rir', e.target.value)}
+                              style={{
+                                minWidth: 0,
+                                width: '100%',
+                                background: '#111c30',
+                                border: '1px solid #22324d',
+                                borderRadius: 10,
+                                padding: '10px 6px',
+                                color: '#f8fafc',
+                                textAlign: 'center',
+                                fontWeight: 600,
+                              }}
+                            >
+                              <option value="0">0</option>
+                              <option value="1">1</option>
+                              <option value="2">2</option>
+                              <option value="3">3</option>
+                              <option value="4">4</option
